@@ -1,0 +1,161 @@
+# filter-audit
+
+Find CI jobs that would miss a change to a file they use. Capture a job in a
+clean checkout, then ask its path selector about **one changed file at a time**.
+
+    job package opened assets/menu.font, but changing assets/menu.font does not select package
+
+A counterexample identifies a filter to investigate. A clean audit only describes
+the inputs observed at that revision with that feature set. **Observations never
+authorize skipping a job.**
+
+## Try it
+
+Build with `cargo build --locked --offline`. Put the resulting `filter-audit`
+binary on your PATH. This example needs Linux, Git and strace. Run it in an
+empty directory.
+
+```sh
+git init -q
+mkdir assets
+echo menu > assets/menu.font
+git add assets/menu.font
+printf 'package:\n  - "src/**"\n' > filters.yml
+
+strace -f -y -s 4096 -e trace=%file,%process,close,close_range,dup,dup2,dup3,fcntl,fchdir,unshare,setns \
+    -o package.trace cat assets/menu.font >/dev/null
+filter-audit observe --repo . --revision fixture --job package \
+    --trace package.trace > package.jsonl
+filter-audit audit --repo . --observations package.jsonl --rules filters.yml
+# Exit 1. Add the missing input family and rerun.
+printf '  - "assets/**/*.font"\n' >> filters.yml
+filter-audit audit --repo . --observations package.jsonl --rules filters.yml
+# checked 1 paths, covered 1, misses 0, unknown traces 0
+```
+
+Use a commit ID as `--revision` for a real capture. Repeat `--feature NAME`
+for each enabled feature. To inspect a raw trace in one command, pass
+`--trace`, `--job` and `--revision` to `audit` in place of `--observations`.
+Pass `--json` to `audit` for counts, counterexamples with their job, revision,
+features and path, and inspection errors.
+
+## Inputs
+
+**Checkout.** Use the same filesystem layout, tracked tree and symlink targets
+as the captured run. Supply the checkout root with `--repo`; the default
+manifest is `git ls-files --cached -z`. For an exported tree, pass
+`--manifest FILE` with one literal UTF-8 repository-relative file name per
+line. Use the Git mode for tracked names containing newlines. Build outputs,
+temporary files and paths outside the tracked set drop out of the comparison.
+A tracked build artifact is still a candidate input.
+
+**Canonical JSONL.** One object per run. All five fields are required. Combine
+runs for the same checkout in one file. Audit different revisions against
+their respective checkout, manifest and selector.
+
+```json
+{"revision":"a1b2c3","job_id":"package","feature_set":["print"],"observed_paths":["assets/menu.font"],"trace_complete":true}
+```
+
+Canonical paths are repository-relative manifest names. A producer following a
+tracked symlink records the link and its tracked target. A lookup of the link
+itself can record the link alone. The importer resolves other path spellings
+against the checkout. Repeated paths count once per observation. Set
+`trace_complete` to false when capture or path resolution was incomplete.
+
+**Linux trace.** Capture from initial exec through the exit of every PID in a
+single `-f -o` file. A single-process trace with no PID prefixes also works.
+Start tracing from the repository root or supply the initial `--cwd`. Include
+process creation, cwd and descriptor changes as in the example. Without
+descriptor annotations, omitting close or dup calls can leave stale fd numbers.
+
+With `-y`, the importer checks annotated working directories against the
+modeled cwd, even for absolute lookups. A successful `getcwd` also checks it.
+Keep raw captures at their original checkout path. To use an equivalent
+checkout elsewhere, run `observe` at the capture location first and transfer
+the repository-relative JSONL.
+
+Fork, vfork and clone children inherit the parent's cwd and descriptors.
+Symbolic CLONE_FS and CLONE_FILES flags share the corresponding tables,
+including threads created with clone3. The importer joins unfinished/resumed
+calls. In a capture with shared tables, a split call other than wait, exit or
+a clone sharing both tables can make the ordering ambiguous and the trace
+unknown.
+
+Successful opens for reading, execs and path metadata lookups can identify
+tracked inputs. Write-only opens and failed lookups supply no read witness.
+Directory listings do not count as file inputs. Enumerating a directory alone
+does not record its entries.
+
+The raw importer requires UTF-8 paths, stable files and a common filesystem
+namespace. A missing exit, unbound PID, abbreviated input name, unresolved
+directory descriptor, ambiguous shared state, nonzero process exit or unsupported
+successful syscall makes the trace unknown. A file-only trace can be usable
+for a single process; a descendant without its spawn record is unknown.
+For a job that creates and deletes untracked scratch files, a narrower syscall
+set avoids importing write-side operations. For example, use this value with
+`strace -f -y -s 4096 -e "trace=$calls" -o job.trace` followed by the job command.
+
+```sh
+calls=open,openat,openat2,stat,lstat,newfstatat,statx,access,faccessat,faccessat2,readlink,readlinkat
+calls=$calls,execve,execveat,clone,clone3,fork,vfork,chdir,fchdir,close,close_range,dup,dup2,dup3,fcntl
+calls=$calls,chroot,pivot_root,setns,unshare,mount,move_mount,umount2
+```
+
+The raw importer holds the capture in memory. Prefixes removed from a log,
+syscalls omitted by the tracer configuration, inherited non-directory file
+reads and inputs delivered over IPC can evade observation. The producer owns
+capture provenance and must identify known gaps.
+
+## Selectors
+
+**Rules file.** Use a job ID at the start of a line and two spaces before each
+list item. This is a small line-oriented subset for path filters. Full workflow
+YAML, predicates, brace expansion and character classes require an adapter.
+
+```yaml
+package:
+  - 'assets/**'
+  - '!assets/drafts/**'
+  - 'assets/drafts/pinned?.font'
+docs:
+  - 'docs/**/*.md'
+```
+
+Rules match the entire repository-relative path. Within a component, `*`
+matches any sequence and `?` matches one character. A whole `**` component
+matches zero or more components, so `dir/**` also matches a file or symlink
+named `dir`. The last matching rule wins. A leading `!` excludes a path.
+Quote a pattern to preserve leading or trailing spaces. A job with no
+matching positive rule is unselected.
+
+**Existing selector.** Pass an executable with `--selector-cmd`. It runs once
+per distinct candidate in each observation. A relative executable path such
+as `./ci/select` resolves from the repository root, which is also the working
+directory. The literal path is argv[1], even if it starts with a hyphen.
+The process receives `FILTER_AUDIT_REVISION` and
+`FILTER_AUDIT_FEATURE_SET` (a JSON array). Print one selected job ID per line.
+Empty stdout means no jobs selected. IDs use ASCII letters, digits, periods,
+hyphens and underscores. Diagnostics belong on stderr. A nonzero exit, invalid
+ID or invalid UTF-8 output makes the inspection unknown. Use an executable
+wrapper when your selector needs flags or emits structured output.
+
+```sh
+filter-audit audit --repo . --observations package.jsonl \
+    --selector-cmd ./ci/selected-jobs-for-one-path --json
+```
+
+## Exit status
+
+- **0** — all observed tracked inputs checked were covered; for `observe`, capture import succeeded.
+- **1** — at least one checked input exposed a missing job.
+- **2** — invalid usage, parse error, incomplete trace or selector inspection error. This takes precedence over a miss. Audits retain counterexamples from inputs they could check.
+
+A raw trace with zero tracked inputs needs a path confirming the checkout,
+such as an annotated cwd at its root. Otherwise import exits 2 because the
+capture could belong to a different checkout. Even a successful audit with
+zero checked paths provides no evidence of filter coverage.
+
+The Rust library exposes `Repository`, `trace::import`, `observations`, `Rules`,
+`External`, `Selector` and `audit`. Both the library and CLI use only the Rust
+standard library. Copyright 2026 Thulite Technologies. Licensed under MIT or Apache-2.0.

@@ -1,0 +1,158 @@
+use crate::Result;
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Component, Path, PathBuf},
+    process::Command,
+};
+
+/// A manifest from the same checkout and revision as the capture.
+pub struct Repository {
+    root: PathBuf,
+    tracked: BTreeSet<String>,
+}
+
+impl Repository {
+    pub fn new(root: &Path, tracked: impl IntoIterator<Item = String>) -> Result<Self> {
+        let root = root
+            .canonicalize()
+            .map_err(|e| format!("repository root: {e}"))?;
+        if !root.is_dir() {
+            return Err("expected a repository directory".into());
+        }
+        let mut paths = BTreeSet::new();
+        for path in tracked {
+            if path.is_empty()
+                || path.contains('\0')
+                || path.split('/').any(|c| matches!(c, "" | "." | ".."))
+            {
+                return Err(format!("invalid manifest path: {path:?}"));
+            }
+            paths.insert(path);
+        }
+        Ok(Self {
+            root,
+            tracked: paths,
+        })
+    }
+
+    pub fn git(root: &Path) -> Result<Self> {
+        let run = |args: &[&str]| -> Result<Vec<u8>> {
+            let out = Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            Ok(out.stdout)
+        };
+        if run(&["rev-parse", "--show-prefix"])? != b"\n" {
+            return Err("--repo must name the checkout root".into());
+        }
+        let bytes = run(&["ls-files", "--cached", "-z"])?;
+        let data = String::from_utf8(bytes).map_err(|_| "manifest contains a non-UTF-8 path")?;
+        Self::new(root, data.split_terminator('\0').map(str::to_owned))
+    }
+
+    pub(crate) fn is_tracked(&self, name: &str) -> bool {
+        self.tracked.contains(name)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn record(&self, path: &Path, seen: &mut BTreeSet<String>) {
+        if let Ok(relative) = path.strip_prefix(&self.root)
+            && let Some(name) = relative.to_str()
+            && self.tracked.contains(name)
+        {
+            seen.insert(name.to_owned());
+        }
+    }
+
+    /// Walk in kernel order so that a symlink followed by ".." uses its target's parent.
+    pub(crate) fn resolve(
+        &self,
+        path: &Path,
+        follow: bool,
+        seen: &mut BTreeSet<String>,
+    ) -> Result<PathBuf> {
+        let mut links = 0;
+        self.walk(&self.root.join(path), follow, seen, &mut links)
+    }
+
+    fn walk(
+        &self,
+        path: &Path,
+        follow: bool,
+        seen: &mut BTreeSet<String>,
+        links: &mut usize,
+    ) -> Result<PathBuf> {
+        let mut here = PathBuf::new();
+        let mut parts = path.components().peekable();
+        while let Some(part) = parts.next() {
+            match part {
+                Component::RootDir => here.push("/"),
+                Component::CurDir => (),
+                Component::ParentDir => {
+                    here.pop();
+                }
+                Component::Normal(name) => {
+                    here.push(name);
+                    if parts.peek().is_none() && !follow {
+                        break;
+                    }
+                    // procfs magic links refer to the tracee, not the importing process.
+                    if here.starts_with("/proc") {
+                        if matches!(
+                            name.to_str(),
+                            Some("cwd" | "root" | "fd" | "exe" | "map_files")
+                        ) {
+                            return Err(format!("process-relative magic link: {}", path.display()));
+                        }
+                        // Preserve the tracee-relative prefix for ordinary pseudo-files.
+                        if matches!(name.to_str(), Some("self" | "thread-self")) {
+                            continue;
+                        }
+                    }
+                    match fs::symlink_metadata(&here) {
+                        Ok(m) if m.is_symlink() => {
+                            self.record(&here, seen);
+                            *links += 1;
+                            if *links > 40 {
+                                return Err("too many symbolic links".into());
+                            }
+                            let target = fs::read_link(&here).map_err(|e| e.to_string())?;
+                            here.pop();
+                            here = self.walk(&here.join(target), true, seen, links)?;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            if self.tracked.contains(
+                                here.strip_prefix(&self.root)
+                                    .ok()
+                                    .and_then(Path::to_str)
+                                    .unwrap_or(""),
+                            ) {
+                                return Err(format!(
+                                    "tracked path missing during resolution: {}",
+                                    here.display()
+                                ));
+                            }
+                        }
+                        Err(e) => return Err(format!("resolve {}: {e}", here.display())),
+                        _ => (),
+                    }
+                }
+                Component::Prefix(_) => return Err("expected a Unix path".into()),
+            }
+        }
+        self.record(&here, seen);
+        Ok(here)
+    }
+}
