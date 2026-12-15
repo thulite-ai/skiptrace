@@ -516,3 +516,106 @@ worker.join()"#,
     f.rules("assets/**");
     assert!(check(f.git_audit(), 0).contains("checked 1 paths, covered 1"));
 }
+
+fn row(job: &str, paths: &str, complete: &str) -> String {
+    format!(
+        r#"{{"revision":"abc","job_id":"{job}","feature_set":[],"observed_paths":[{paths}],"trace_complete":{complete}}}"#
+    )
+}
+
+#[test]
+fn strict_profile_separates_absent_incomplete_and_misses() {
+    let help = Command::new(BIN).arg("--help").output().unwrap();
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("--strict"));
+    assert!(help.contains("--require-job"));
+    assert!(help.contains("never authorize skipping"));
+
+    let f = Fixture::new();
+    let audit = |extra: &[&str]| {
+        f.cmd("audit")
+            .args(["--observations", "runs", "--rules", "rules"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+
+    f.write("runs", "");
+    let empty = check(audit(&[]), 2);
+    assert!(empty.contains("absent: empty observation set"));
+    assert!(!empty.contains("opened"));
+    let empty_json = check(audit(&["--json", "--strict"]), 2);
+    assert!(empty_json.contains(r#""misses":0"#));
+    assert!(empty_json.contains(r#""absent":1"#));
+    assert!(empty_json.contains(r#""incomplete":0"#));
+    assert!(empty_json.contains("empty observation set"));
+    assert!(empty_json.contains(r#""strict":true"#));
+
+    f.rules("src/**");
+    f.write("runs", &row("package", r#""assets/index""#, "true"));
+    let miss = check(audit(&[]), 1);
+    assert!(miss.contains("job package opened assets/index"));
+    assert!(miss.contains("absent 0, incomplete 0"));
+    assert!(!miss.contains("absent:"));
+    assert!(!miss.contains("incomplete:"));
+    let strict_miss = check(audit(&["--strict"]), 1);
+    assert!(strict_miss.contains("job package opened assets/index"));
+
+    f.write("runs", &row("package", r#""assets/index""#, "false"));
+    let partial = check(audit(&["--strict", "--json"]), 2);
+    assert!(partial.contains(r#""incomplete":1"#));
+    assert!(partial.contains(r#""misses":1"#));
+    assert!(partial.contains(r#""path":"assets/index""#));
+    assert!(partial.contains(r#""absent":0"#));
+    let partial_text = check(audit(&["--strict"]), 2);
+    assert!(partial_text.contains("incomplete: job package at abc"));
+    assert!(partial_text.contains("job package opened assets/index"));
+
+    f.write("rules", "docs:\n  - 'assets/**'\npackage:\n  - 'src/**'\n");
+    f.write("runs", &row("docs", r#""assets/index""#, "true"));
+    let noted = check(audit(&["--require-job", "package"]), 0);
+    assert!(noted.contains("absent: no observation for job package"));
+    assert!(noted.contains("checked 1 paths, covered 1, misses 0"));
+    assert!(!noted.contains("opened"));
+    let refused = check(
+        audit(&["--strict", "--require-job", "package", "--json"]),
+        2,
+    );
+    assert!(refused.contains(r#""absent":1"#));
+    assert!(refused.contains("absent job package"));
+    assert!(refused.contains(r#""misses":0"#));
+
+    f.write("runs", &row("package", "", "true"));
+    let open = check(audit(&[]), 0);
+    assert!(open.contains("checked 0 paths, covered 0, misses 0"));
+    assert!(!open.contains("evidence:"));
+    let closed = check(audit(&["--strict"]), 2);
+    assert!(closed.contains("evidence: checked 0 paths"));
+    assert!(!closed.contains("opened"));
+    assert!(!closed.contains("incomplete:"));
+
+    f.rules("src/**");
+    f.write("runs", &row("package", r#""assets/index""#, "true"));
+    let both = check(audit(&["--require-job", "docs"]), 1);
+    assert!(both.contains("opened assets/index"));
+    assert!(both.contains("absent: no observation for job docs"));
+    let both_strict = check(audit(&["--strict", "--require-job", "docs"]), 2);
+    assert!(both_strict.contains("opened assets/index"));
+    assert!(both_strict.contains("absent: no observation for job docs"));
+
+    f.rules("assets/**");
+    f.write(
+        "runs",
+        r#"{"revision":"abc","job_id":"package","feature_set":["pdf","print"],"observed_paths":["assets/index"],"trace_complete":true}"#,
+    );
+    check(
+        audit(&["--strict", "--require-job", "package=print,pdf"]),
+        0,
+    );
+    let wrong = check(audit(&["--strict", "--require-job", "package=print"]), 2);
+    assert!(wrong.contains("with features [\"print\"]"));
+
+    let observe = f.trace("observe").arg("--strict").output().unwrap();
+    assert_eq!(observe.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&observe.stderr).contains("apply to audit"));
+}

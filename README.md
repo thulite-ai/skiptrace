@@ -30,14 +30,16 @@ filter-audit audit --repo . --observations package.jsonl --rules filters.yml
 # Exit 1. Add the missing input family and rerun.
 printf '  - "assets/**/*.font"\n' >> filters.yml
 filter-audit audit --repo . --observations package.jsonl --rules filters.yml
-# checked 1 paths, covered 1, misses 0, unknown traces 0
+# checked 1 paths, covered 1, misses 0, unknown traces 0, absent 0, incomplete 0
 ```
 
 Use a commit ID as `--revision` for a real capture. Repeat `--feature NAME`
 for each enabled feature. To inspect a raw trace in one command, pass
 `--trace`, `--job` and `--revision` to `audit` in place of `--observations`.
 Pass `--json` to `audit` for counts, counterexamples with their job, revision,
-features and path, and inspection errors.
+features and path, absent observations, incomplete traces and inspection
+errors. A counterexample is a selector miss. It is not the same thing as a
+job that was never observed, or a capture marked incomplete.
 
 ## Inputs
 
@@ -148,14 +150,52 @@ filter-audit audit --repo . --observations package.jsonl \
 ## Exit status
 
 - **0** — all observed tracked inputs checked were covered; for `observe`, capture import succeeded.
-- **1** — at least one checked input exposed a missing job.
-- **2** — invalid usage, parse error, incomplete trace or selector inspection error. This takes precedence over a miss. Audits retain counterexamples from inputs they could check.
+- **1** — at least one checked input was a selector miss: the job opened the path and the selector did not choose that job.
+- **2** — invalid usage, parse error, incomplete trace, selector inspection error, or a strict evidence gap. This takes precedence over a miss. Audits retain counterexamples from inputs they could check.
+
+Reports name the three outcomes separately. An **absent** observation means the observation set is empty, or `--require-job` named a job or feature set that never appears. An **incomplete** trace has `trace_complete` set to false. A **miss** is a tracked path the selector did not cover. A miss found inside an incomplete trace is still listed; the exit code stays 2.
 
 A raw trace with zero tracked inputs needs a path confirming the checkout,
 such as an annotated cwd at its root. Otherwise import exits 2 because the
 capture could belong to a different checkout. Even a successful audit with
 zero checked paths provides no evidence of filter coverage.
 
+## Strict CI profile
+
+A clean audit is not permission to skip a job. It only describes paths this
+capture saw. `--strict` turns a run that checked no paths into exit 2, so a
+green result has to rest on at least one checked path. `--require-job JOB`
+names a job that must appear. `JOB=feat,feat` requires that feature set
+exactly (order does not matter). Without `--strict`, a missing job is still
+printed as absent and the exit code is unchanged. With `--strict`, that
+absence is an evidence gap and the exit code is 2. Passing the profile does
+not authorize skipping a job that was not required, and a required job being
+present says nothing about files the capture did not open.
+
+```sh
+filter-audit audit --repo . --observations runs.jsonl \
+    --selector-cmd ./ci/selected-jobs --strict \
+    --require-job package --require-job docs=print --json
+```
+
+### GitHub Actions
+
+The selector stays an executable passed to `--selector-cmd`. filter-audit does
+not parse workflow YAML. One job can feed it observations you already captured:
+
+```yaml
+- name: Audit path filters
+  run: |
+    filter-audit audit --repo . \
+      --observations observations.jsonl \
+      --selector-cmd ./ci/selected-jobs \
+      --strict \
+      --require-job package \
+      --require-job docs=print \
+      --json
+```
+
 The Rust library exposes `Repository`, `trace::import`, `observations`, `Rules`,
-`External`, `Selector` and `audit`. Both the library and CLI use only the Rust
+`External`, `Selector`, `audit`, `JobSpec`, `Policy` and `Report::apply_policy`.
+Both the library and CLI use only the Rust
 standard library. Copyright 2026 Thulite Technologies. Licensed under MIT or Apache-2.0.
