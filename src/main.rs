@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
-use filter_audit::{
+use skiptrace::{
     External, JobSpec, Observation, Policy, Report, Repository, Result, Rules, Selector, audit,
     observation_lines, trace,
 };
 use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode};
 
 const HELP: &str =
-    "filter-audit observe --repo DIR --trace FILE --job ID --revision REV [--feature NAME]...
-filter-audit audit --repo DIR (--observations JSONL | --trace FILE --job ID --revision REV)
+    "skiptrace observe --repo DIR --trace FILE --job ID --revision REV [--feature NAME]...
+skiptrace audit --repo DIR (--observations JSONL | --trace FILE --job ID --revision REV)
                   (--rules FILE | --selector-cmd EXECUTABLE)
                   [--strict] [--require-job JOB[=FEATURE,...]] [--json]
 
@@ -218,7 +218,7 @@ fn main() -> ExitCode {
                     .to_json()
                 );
             } else {
-                eprintln!("filter-audit: {e}");
+                eprintln!("skiptrace: {e}");
             }
             ExitCode::from(2)
         }

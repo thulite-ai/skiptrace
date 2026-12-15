@@ -130,9 +130,9 @@ impl Selector for External {
         let out = Command::new(&self.program)
             .arg(path)
             .current_dir(&self.root)
-            .env("FILTER_AUDIT_REVISION", &run.revision)
+            .env("SKIPTRACE_REVISION", &run.revision)
             .env(
-                "FILTER_AUDIT_FEATURE_SET",
+                "SKIPTRACE_FEATURE_SET",
                 crate::json::array(&run.feature_set),
             )
             .output()

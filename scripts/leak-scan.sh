@@ -5,7 +5,7 @@
 # addresses other than the project's own and documentation examples.
 #
 #   sh scripts/leak-scan.sh                  scan files and commit messages
-#   FILTER_AUDIT_LEAK_EXTRA=FILE sh ...      also scan for the extended
+#   SKIPTRACE_LEAK_EXTRA=FILE sh ...      also scan for the extended
 #                                            regexes in FILE, one per line:
 #                                            case-insensitive, or
 #                                            case-sensitive with the prefix
@@ -91,7 +91,7 @@ if [ -n "$emails" ]; then
     hits=$((hits + $(printf '%s\n' "$emails" | wc -l)))
 fi
 
-if [ -n "${FILTER_AUDIT_LEAK_EXTRA:-}" ]; then
+if [ -n "${SKIPTRACE_LEAK_EXTRA:-}" ]; then
     extra=0
     while IFS= read -r p; do
         case "$p" in
@@ -99,7 +99,7 @@ if [ -n "${FILTER_AUDIT_LEAK_EXTRA:-}" ]; then
             case:*) scan -E "${p#case:}"; extra=$((extra + 1)) ;;
             *) scan -iE "$p"; extra=$((extra + 1)) ;;
         esac
-    done < "$FILTER_AUDIT_LEAK_EXTRA"
+    done < "$SKIPTRACE_LEAK_EXTRA"
     echo "leak-scan: also scanned $extra private pattern(s)"
 fi
 

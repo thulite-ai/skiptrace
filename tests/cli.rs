@@ -6,13 +6,13 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const BIN: &str = env!("CARGO_BIN_EXE_filter-audit");
+const BIN: &str = env!("CARGO_BIN_EXE_skiptrace");
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!(
-            "filter-audit-{}-{}",
+            "skiptrace-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -212,7 +212,7 @@ fn external_selector_receives_literal_path_and_context() {
     f.write("tracked", &format!("{path}\nassets/index\n"));
     f.write("runs",&format!(r#"{{"trace_complete":true,"revision":"123","observed_paths":["{path}","assets/index","scratch"],"job_id":"package","feature_set":["print"]}}"#));
     f.write("choose",r#"#!/bin/sh
-[ "$#" = 1 ] && [ "$FILTER_AUDIT_REVISION" = 123 ] && [ "$FILTER_AUDIT_FEATURE_SET" = '["print"]' ] || exit 7
+[ "$#" = 1 ] && [ "$SKIPTRACE_REVISION" = 123 ] && [ "$SKIPTRACE_FEATURE_SET" = '["print"]' ] || exit 7
 case "$1" in
   'assets/$(echo hi) file') echo package ;;
   assets/index) echo other ;;

@@ -1,4 +1,4 @@
-# filter-audit
+# skiptrace
 
 Find CI jobs that would miss a change to a file they use. Capture a job in a
 clean checkout, then ask its path selector about **one changed file at a time**.
@@ -11,7 +11,7 @@ authorize skipping a job.**
 
 ## Try it
 
-Build with `cargo build --locked --offline`. Put the resulting `filter-audit`
+Build with `cargo build --locked --offline`. Put the resulting `skiptrace`
 binary on your PATH. This example needs Linux, Git and strace. Run it in an
 empty directory.
 
@@ -24,12 +24,12 @@ printf 'package:\n  - "src/**"\n' > filters.yml
 
 strace -f -y -s 4096 -e trace=%file,%process,close,close_range,dup,dup2,dup3,fcntl,fchdir,unshare,setns \
     -o package.trace cat assets/menu.font >/dev/null
-filter-audit observe --repo . --revision fixture --job package \
+skiptrace observe --repo . --revision fixture --job package \
     --trace package.trace > package.jsonl
-filter-audit audit --repo . --observations package.jsonl --rules filters.yml
+skiptrace audit --repo . --observations package.jsonl --rules filters.yml
 # Exit 1. Add the missing input family and rerun.
 printf '  - "assets/**/*.font"\n' >> filters.yml
-filter-audit audit --repo . --observations package.jsonl --rules filters.yml
+skiptrace audit --repo . --observations package.jsonl --rules filters.yml
 # checked 1 paths, covered 1, misses 0, unknown traces 0, absent 0, incomplete 0
 ```
 
@@ -135,15 +135,15 @@ matching positive rule is unselected.
 per distinct candidate in each observation. A relative executable path such
 as `./ci/select` resolves from the repository root, which is also the working
 directory. The literal path is argv[1], even if it starts with a hyphen.
-The process receives `FILTER_AUDIT_REVISION` and
-`FILTER_AUDIT_FEATURE_SET` (a JSON array). Print one selected job ID per line.
+The process receives `SKIPTRACE_REVISION` and
+`SKIPTRACE_FEATURE_SET` (a JSON array). Print one selected job ID per line.
 Empty stdout means no jobs selected. IDs use ASCII letters, digits, periods,
 hyphens and underscores. Diagnostics belong on stderr. A nonzero exit, invalid
 ID or invalid UTF-8 output makes the inspection unknown. Use an executable
 wrapper when your selector needs flags or emits structured output.
 
 ```sh
-filter-audit audit --repo . --observations package.jsonl \
+skiptrace audit --repo . --observations package.jsonl \
     --selector-cmd ./ci/selected-jobs-for-one-path --json
 ```
 
@@ -173,20 +173,20 @@ not authorize skipping a job that was not required, and a required job being
 present says nothing about files the capture did not open.
 
 ```sh
-filter-audit audit --repo . --observations runs.jsonl \
+skiptrace audit --repo . --observations runs.jsonl \
     --selector-cmd ./ci/selected-jobs --strict \
     --require-job package --require-job docs=print --json
 ```
 
 ### GitHub Actions
 
-The selector stays an executable passed to `--selector-cmd`. filter-audit does
+The selector stays an executable passed to `--selector-cmd`. skiptrace does
 not parse workflow YAML. One job can feed it observations you already captured:
 
 ```yaml
 - name: Audit path filters
   run: |
-    filter-audit audit --repo . \
+    skiptrace audit --repo . \
       --observations observations.jsonl \
       --selector-cmd ./ci/selected-jobs \
       --strict \

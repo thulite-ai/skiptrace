@@ -411,7 +411,7 @@ mod tests {
         fn new() -> Self {
             static N: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
-                "filter-audit-lib-{}-{}",
+                "skiptrace-lib-{}-{}",
                 std::process::id(),
                 N.fetch_add(1, Ordering::Relaxed)
             ));
