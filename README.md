@@ -1,9 +1,27 @@
 # skiptrace
 
-Find CI jobs that would miss a change to a file they use. Capture a job in a
-clean checkout, then ask its path selector about **one changed file at a time**.
+Find a CI job that opened a file its path filter would not select. The
+filter below matches only `src/**`, and the job opened `assets/menu.font`,
+so the audit exits 1.
 
-    job package opened assets/menu.font, but changing assets/menu.font does not select package
+```console
+$ skiptrace audit --repo . --observations package.jsonl --rules filters.yml
+job package opened assets/menu.font, but changing assets/menu.font does not select package (revision fixture, features [])
+checked 1 paths, covered 0, misses 1, unknown traces 0, absent 0, incomplete 0
+$ echo $?
+1
+$ printf '  - "assets/**/*.font"\n' >> filters.yml
+$ skiptrace audit --repo . --observations package.jsonl --rules filters.yml
+checked 1 paths, covered 1, misses 0, unknown traces 0, absent 0, incomplete 0
+$ echo $?
+0
+```
+
+`package.jsonl` is one observation: revision `fixture`, job `package`, path
+`assets/menu.font`, imported from an strace of `cat assets/menu.font`.
+`filters.yml` started as a `package` job whose only pattern is `src/**`.
+The second command adds `assets/**/*.font`. The capture steps are under
+Try it below. Each audit asks the selector about one changed file at a time.
 
 A counterexample identifies a filter to investigate. A clean audit only describes
 the inputs observed at that revision with that feature set. **Observations never
