@@ -1,219 +1,204 @@
 # skiptrace
 
-Find a CI job that opened a file its path filter would not select. The
-filter below matches only `src/**`, and the job opened `assets/menu.font`,
-so the audit exits 1.
+Find CI path filters that miss files a job actually reads—and missing files (`ENOENT`) a job probes that an attacker or PR could create without triggering CI.
+
+Run a job once under `skiptrace run` with `--explain --suggest --ghosts`. Here `filters.yml` watches only `src/**`, so `cargo metadata --no-deps` misses `Cargo.toml` and `rust-toolchain.toml` and exposes uncovered `ENOENT` probes like `.cargo/config.toml` and `build.rs`:
 
 ```console
-$ skiptrace audit --repo . --observations package.jsonl --rules filters.yml
-job package opened assets/menu.font, but changing assets/menu.font does not select package (revision fixture, features [])
-checked 1 paths, covered 0, misses 1, unknown traces 0, absent 0, incomplete 0
+$ printf 'check:\n  - "src/**"\n' > filters.yml
+$ skiptrace run --repo . --job check --revision head --rules filters.yml \
+    --explain --suggest --ghosts -- cargo metadata --format-version 1 --no-deps
+job check opened Cargo.toml, but changing Cargo.toml does not select check (revision head, features [])
+  reason: no rule matched for job check
+job check opened rust-toolchain.toml, but changing rust-toolchain.toml does not select check (revision head, features [])
+  reason: no rule matched for job check
+GHOST MISS: job check probed .cargo (ENOENT); creating this file would NOT trigger job check
+  reason: no rule matched for job check
+GHOST MISS: job check probed .cargo/config (ENOENT); creating this file would NOT trigger job check
+  reason: no rule matched for job check
+GHOST MISS: job check probed .cargo/config.toml (ENOENT); creating this file would NOT trigger job check
+  reason: no rule matched for job check
+GHOST MISS: job check probed benches (ENOENT); creating this file would NOT trigger job check
+  reason: no rule matched for job check
+GHOST MISS: job check probed build.rs (ENOENT); creating this file would NOT trigger job check
+  reason: no rule matched for job check
+GHOST MISS: job check probed examples/quick-demo/main.rs (ENOENT); creating this file would NOT trigger job check
+  reason: no rule matched for job check
+GHOST MISS: job check probed rust-toolchain (ENOENT); creating this file would NOT trigger job check
+  reason: no rule matched for job check
+suggested rules:
+  check:
+    - 'Cargo.toml'
+    - 'rust-toolchain.toml'
+Before: 2 misses -> After: 0 misses
+Additional tracked paths selected: 2 (0 collateral)
+checked 4 paths, covered 2, misses 2, unknown traces 0, absent 0, incomplete 0, ghost checked 8, ghost misses 7
 $ echo $?
 1
-$ printf '  - "assets/**/*.font"\n' >> filters.yml
-$ skiptrace audit --repo . --observations package.jsonl --rules filters.yml
-checked 1 paths, covered 1, misses 0, unknown traces 0, absent 0, incomplete 0
-$ echo $?
-0
 ```
 
-`package.jsonl` is one observation: revision `fixture`, job `package`, path
-`assets/menu.font`, imported from an strace of `cat assets/menu.font`.
-`filters.yml` started as a `package` job whose only pattern is `src/**`.
-The second command adds `assets/**/*.font`. The capture steps are under
-Try it below. Each audit asks the selector about one changed file at a time.
+A counterexample identifies a filter to investigate. A clean audit only describes the inputs witnessed at that revision with that feature set. **Observations never authorize skipping a job.**
 
-A counterexample identifies a filter to investigate. A clean audit only describes
-the inputs observed at that revision with that feature set. **Observations never
-authorize skipping a job.**
+## Portable quick demo (no `strace` required)
 
-## Try it
+Build with `cargo build --locked --offline` and audit the checked-in fixture under `examples/quick-demo/` on any platform:
 
-Build with `cargo build --locked --offline`. Put the resulting `skiptrace`
-binary on your PATH. This example needs Linux, Git and strace. Run it in an
-empty directory.
+```console
+$ skiptrace audit \
+    --repo examples/quick-demo \
+    --manifest examples/quick-demo/manifest.txt \
+    --observations examples/quick-demo/observations.jsonl \
+    --rules examples/quick-demo/filters.yml \
+    --explain --suggest --ghosts
+job package opened assets/menu.font, but changing assets/menu.font does not select package (revision demo-rev, features ["print"])
+  reason: no rule matched for job package
+GHOST MISS: job package probed .cargo/config.toml (ENOENT); creating this file would NOT trigger job package
+  reason: no rule matched for job package
+GHOST MISS: job package probed build.rs (ENOENT); creating this file would NOT trigger job package
+  reason: no rule matched for job package
+suggested rules:
+  package:
+    - 'assets/menu.font'
+Before: 1 misses -> After: 0 misses
+Additional tracked paths selected: 1 (0 collateral)
+checked 2 paths, covered 1, misses 1, unknown traces 0, absent 0, incomplete 0, ghost checked 2, ghost misses 2
+```
+
+## One-command Linux capture (`skiptrace run`)
+
+`skiptrace run` launches `strace` with the optimal `-f -y -s 4096 -e trace=...` filter into a private `0600` temp file, captures `strace` version metadata, imports observations automatically, cleans up the raw trace on exit (unless `--keep-trace FILE` is passed), and either emits canonical JSONL (`--out FILE` or stdout) or audits immediately when `--rules`, `--github-workflow`, or `--selector-cmd` is supplied:
 
 ```sh
-git init -q
-mkdir assets
-echo menu > assets/menu.font
-git add assets/menu.font
-printf 'package:\n  - "src/**"\n' > filters.yml
+# Capture and audit a multithreaded test suite in one command
+skiptrace run --repo . --job test \
+  --github-workflow .github/workflows/ci.yml \
+  --strict --min-paths 5 --explain --suggest --ghosts \
+  --evidence skiptrace-evidence.json --sarif skiptrace.sarif \
+  -- cargo test --locked --offline
 
-strace -f -y -s 4096 -e trace=%file,%process,close,close_range,dup,dup2,dup3,fcntl,fchdir,unshare,setns \
-    -o package.trace cat assets/menu.font >/dev/null
-skiptrace observe --repo . --revision fixture --job package \
-    --trace package.trace > package.jsonl
-skiptrace audit --repo . --observations package.jsonl --rules filters.yml
-# Exit 1. Add the missing input family and rerun.
-printf '  - "assets/**/*.font"\n' >> filters.yml
-skiptrace audit --repo . --observations package.jsonl --rules filters.yml
-# checked 1 paths, covered 1, misses 0, unknown traces 0, absent 0, incomplete 0
+# Capture canonical JSONL only (e.g. transfer to another runner for audit)
+skiptrace run --repo . --job build --out build.jsonl -- cargo build --locked
 ```
 
-Use a commit ID as `--revision` for a real capture. Repeat `--feature NAME`
-for each enabled feature. To inspect a raw trace in one command, pass
-`--trace`, `--job` and `--revision` to `audit` in place of `--observations`.
-Pass `--json` to `audit` for counts, counterexamples with their job, revision,
-features and path, absent observations, incomplete traces and inspection
-errors. A counterexample is a selector miss. It is not the same thing as a
-job that was never observed, or a capture marked incomplete.
+- **Multithreaded builds:** When `strace -y` annotates descriptors (`AT_FDCWD</path/to/repo>`, `3</path/to/dir>`), `skiptrace` trusts the kernel-resolved annotation directly so concurrent threads (`cargo test`, `git grep`, `rg`) do not fail on shared `CLONE_FS`/`CLONE_FILES` ordering. Unannotated relative lookups whose shared `cwd` or descriptor table had an overlapping mutation still fail closed with exit `2`.
+- **Harmless nonzero child exits:** `skiptrace` tracks the root PID (first PID in the trace). Descendant commands that exit nonzero (such as `grep -q pattern file || true` or `which foo`) or helper children killed by signals (such as orphan cleanup under `subreap`) do not invalidate the trace. A nonzero root exit still fails the capture with exit `2` unless `--allow-nonzero-root` is explicitly passed.
 
-## Inputs
+## Ghost inputs (`--ghosts` and `--fail-on-ghosts`)
 
-**Checkout.** Use the same filesystem layout, tracked tree and symlink targets
-as the captured run. Supply the checkout root with `--repo`; the default
-manifest is `git ls-files --cached -z`. For an exported tree, pass
-`--manifest FILE` with one literal UTF-8 repository-relative file name per
-line. Use the Git mode for tracked names containing newlines. Build outputs,
-temporary files and paths outside the tracked set drop out of the comparison.
-A tracked build artifact is still a candidate input.
+Build tools probe optional repository files that do not yet exist (`.cargo/config.toml`, `rust-toolchain`, `build.rs`, `.env`, `Makefile`). If those paths are absent from a job's path filter, a PR creating them can alter the build without triggering CI.
 
-**Canonical JSONL.** One object per run. All five fields are required. Combine
-runs for the same checkout in one file. Audit different revisions against
-their respective checkout, manifest and selector.
+- Pass `--ghosts` to `run`, `observe`, or `audit` to record failed read/metadata `ENOENT` lookups inside the repository root (excluding `.git/` internals and write-only/`O_CREAT` opens) in a separate `ghost_paths` observation class.
+- Uncovered ghost probes print `GHOST MISS: job <job> probed <path> (ENOENT); creating this file would NOT trigger job <job>` and stay strictly separate from tracked-file misses so existing exit codes remain unchanged.
+- Pass `--fail-on-ghosts` (implies `--ghosts`) to exit `1` when any probed ghost path is uncovered by the job's filter.
 
-```json
-{"revision":"a1b2c3","job_id":"package","feature_set":["print"],"observed_paths":["assets/menu.font"],"trace_complete":true}
-```
+## Explain, verified suggestions, and filter PR diffs
 
-Canonical paths are repository-relative manifest names. A producer following a
-tracked symlink records the link and its tracked target. A lookup of the link
-itself can record the link alone. The importer resolves other path spellings
-against the checkout. Repeated paths count once per observation. Set
-`trace_complete` to false when capture or path resolution was incomplete.
-
-**Linux trace.** Capture from initial exec through the exit of every PID in a
-single `-f -o` file. A single-process trace with no PID prefixes also works.
-Start tracing from the repository root or supply the initial `--cwd`. Include
-process creation, cwd and descriptor changes as in the example. Without
-descriptor annotations, omitting close or dup calls can leave stale fd numbers.
-
-With `-y`, the importer checks annotated working directories against the
-modeled cwd, even for absolute lookups. A successful `getcwd` also checks it.
-Keep raw captures at their original checkout path. To use an equivalent
-checkout elsewhere, run `observe` at the capture location first and transfer
-the repository-relative JSONL.
-
-Fork, vfork and clone children inherit the parent's cwd and descriptors.
-Symbolic CLONE_FS and CLONE_FILES flags share the corresponding tables,
-including threads created with clone3. The importer joins unfinished/resumed
-calls. In a capture with shared tables, a split call other than wait, exit or
-a clone sharing both tables can make the ordering ambiguous and the trace
-unknown.
-
-Successful opens for reading, execs and path metadata lookups can identify
-tracked inputs. Write-only opens and failed lookups supply no read witness.
-Directory listings do not count as file inputs. Enumerating a directory alone
-does not record its entries.
-
-The raw importer requires UTF-8 paths, stable files and a common filesystem
-namespace. A missing exit, unbound PID, abbreviated input name, unresolved
-directory descriptor, ambiguous shared state, nonzero process exit or unsupported
-successful syscall makes the trace unknown. A file-only trace can be usable
-for a single process; a descendant without its spawn record is unknown.
-For a job that creates and deletes untracked scratch files, a narrower syscall
-set avoids importing write-side operations. For example, use this value with
-`strace -f -y -s 4096 -e "trace=$calls" -o job.trace` followed by the job command.
-
-```sh
-calls=open,openat,openat2,stat,lstat,newfstatat,statx,access,faccessat,faccessat2,readlink,readlinkat
-calls=$calls,execve,execveat,clone,clone3,fork,vfork,chdir,fchdir,close,close_range,dup,dup2,dup3,fcntl
-calls=$calls,chroot,pivot_root,setns,unshare,mount,move_mount,umount2
-```
-
-The raw importer holds the capture in memory. Prefixes removed from a log,
-syscalls omitted by the tracer configuration, inherited non-directory file
-reads and inputs delivered over IPC can evade observation. The producer owns
-capture provenance and must identify known gaps.
-
-## Selectors
-
-**Rules file.** Use a job ID at the start of a line and two spaces before each
-list item. This is a small line-oriented subset for path filters. Full workflow
-YAML, predicates, brace expansion and character classes require an adapter.
-
-```yaml
-package:
-  - 'assets/**'
-  - '!assets/drafts/**'
-  - 'assets/drafts/pinned?.font'
-docs:
-  - 'docs/**/*.md'
-```
-
-Rules match the entire repository-relative path. Within a component, `*`
-matches any sequence and `?` matches one character. A whole `**` component
-matches zero or more components, so `dir/**` also matches a file or symlink
-named `dir`. The last matching rule wins. A leading `!` excludes a path.
-Quote a pattern to preserve leading or trailing spaces. A job with no
-matching positive rule is unselected.
-
-**Existing selector.** Pass an executable with `--selector-cmd`. It runs once
-per distinct candidate in each observation. A relative executable path such
-as `./ci/select` resolves from the repository root, which is also the working
-directory. The literal path is argv[1], even if it starts with a hyphen.
-The process receives `SKIPTRACE_REVISION` and
-`SKIPTRACE_FEATURE_SET` (a JSON array). Print one selected job ID per line.
-Empty stdout means no jobs selected. IDs use ASCII letters, digits, periods,
-hyphens and underscores. Diagnostics belong on stderr. A nonzero exit, invalid
-ID or invalid UTF-8 output makes the inspection unknown. Use an executable
-wrapper when your selector needs flags or emits structured output.
-
-```sh
-skiptrace audit --repo . --observations package.jsonl \
-    --selector-cmd ./ci/selected-jobs-for-one-path --json
-```
-
-## Exit status
-
-- **0** — all observed tracked inputs checked were covered; for `observe`, capture import succeeded.
-- **1** — at least one checked input was a selector miss: the job opened the path and the selector did not choose that job.
-- **2** — invalid usage, parse error, incomplete trace, selector inspection error, or a strict evidence gap. This takes precedence over a miss. Audits retain counterexamples from inputs they could check.
-
-Reports name the three outcomes separately. An **absent** observation means the observation set is empty, or `--require-job` named a job or feature set that never appears. An **incomplete** trace has `trace_complete` set to false. A **miss** is a tracked path the selector did not cover. A miss found inside an incomplete trace is still listed; the exit code stays 2.
-
-A raw trace with zero tracked inputs needs a path confirming the checkout,
-such as an annotated cwd at its root. Otherwise import exits 2 because the
-capture could belong to a different checkout. Even a successful audit with
-zero checked paths provides no evidence of filter coverage.
-
-## Strict CI profile
-
-A clean audit is not permission to skip a job. It only describes paths this
-capture saw. `--strict` turns a run that checked no paths into exit 2, so a
-green result has to rest on at least one checked path. `--require-job JOB`
-names a job that must appear. `JOB=feat,feat` requires that feature set
-exactly (order does not matter). Without `--strict`, a missing job is still
-printed as absent and the exit code is unchanged. With `--strict`, that
-absence is an evidence gap and the exit code is 2. Passing the profile does
-not authorize skipping a job that was not required, and a required job being
-present says nothing about files the capture did not open.
+- **`--explain`** prints structured match provenance for every miss: the winning negation rule line (`excluded by negation rule '!...' at line N`), `no rule matched`, or `no filter block defined`.
+- **`--suggest`** computes the smallest faithful literal inclusion rule for each miss under built-in `--rules` or `--github-workflow`, **replays** the patched rules against both all observations (`Before: N misses -> After: 0 misses`) and the entire tracked manifest (`Additional tracked paths selected: K (0 collateral)`). If any path cannot be faithfully represented in the active dialect (for example, a filename containing `?` in `default` dialect), `--suggest` refuses fail-closed instead of guessing.
+- **`--base-rules OLD --rules NEW`** compares an existing filter against a proposed change and classifies every checked path into `newly missed`, `previously missed`, and `newly covered`.
 
 ```sh
 skiptrace audit --repo . --observations runs.jsonl \
-    --selector-cmd ./ci/selected-jobs --strict \
-    --require-job package --require-job docs=print --json
+  --base-rules filters.base.yml --rules filters.pr.yml \
+  --explain --suggest
 ```
 
-### GitHub Actions
+## Selectors and glob dialects
 
-The selector stays an executable passed to `--selector-cmd`. skiptrace does
-not parse workflow YAML. One job can feed it observations you already captured:
+### Rules file (`--rules`) and `--glob-dialect <default|github>`
+
+Rules files use a job ID at column 0 and two spaces before each `- ` pattern. The last matching rule wins; a leading `!` excludes a path.
+
+| Feature | `--glob-dialect default` | `--glob-dialect github` |
+| --- | --- | --- |
+| `*` | Zero or more non-`/` characters | Zero or more non-`/` characters |
+| `**` | Standalone path segment only (`a/**/b`, `docs/**` matches `docs` too) | Anywhere, including `/` (`**.js`, `docs/**.md`, `**/*.rs`, `a/**/b`; `docs/**` requires `docs/`) |
+| `?` | Any single character except `/` (`menu.f?nt` -> `menu.font`) | Zero or one of preceding character/class per GitHub `paths:` rules (`colou?r` -> `color`, `colour`) |
+| `+` | Literal `+` | One or more of preceding character/class (`v[0-9]+`) |
+| `[abc]`, `[0-9]`, `[a-z]`, `[A-Z]` | Rejected (exit 2) | Supported; malformed/unclosed `[`, `[]`, `[z-a]`, `[!a]`, `[^a]` fail closed (exit 2) |
+| `\` escapes | Rejected (exit 2) | Escapes `\*`, `\?`, `\+`, `\[`, `\]`, `\\`, `\!` (unknown escapes fail closed) |
+
+### Strict GitHub workflow extractor (`--github-workflow`)
+
+Point `skiptrace` directly at a `.github/workflows/*.yml` file to extract static `on.push.paths`, `on.pull_request.paths`, and `paths-ignore` filters (defaulting to `--glob-dialect github`) for every job under `jobs:`:
+
+```sh
+skiptrace audit --repo . --observations runs.jsonl \
+  --github-workflow .github/workflows/ci.yml \
+  --explain --suggest
+```
+
+The extractor is intentionally narrow and **fails closed with exit `2`** rather than guessing on:
+
+- Dynamic `${{ ... }}` expressions inside `on:` triggers
+- Job-level `if:` conditions or reusable workflows (`jobs.<id>.uses:`)
+- Dynamic path-filter actions (`dorny/paths-filter`, `tj-actions/changed-files`, etc.)
+- Mismatched `push` vs `pull_request` filters (pass `--workflow-event push|pull_request` to select one)
+- YAML anchors, aliases, merge keys (`<<:`), or multi-document streams
+
+For dynamic or custom selectors, pass an executable via `--selector-cmd`.
+
+### External selector (`--selector-cmd`)
+
+Pass an executable with `--selector-cmd`. It runs once per distinct candidate path with `argv[1]` set to the literal repository-relative path, working directory at the repo root, and `SKIPTRACE_REVISION` and `SKIPTRACE_FEATURE_SET` (JSON array) in its environment. Print one selected job ID per line; empty stdout selects no jobs. Nonzero exit, invalid UTF-8, or invalid job IDs exit `2`.
+
+## Strict CI profile and per-job evidence floor
+
+- `--strict` exits `2` when zero paths were checked, a required job is absent, or a `--min-paths` floor is not met.
+- `--require-job JOB` (or `JOB=feat,feat` for an exact order-free feature set) names a job that must appear in the observations.
+- `--min-paths N` sets the minimum number of unique tracked paths that each `--require-job` (or the overall audit when no `--require-job` is given) must check. This prevents a required job from satisfying `--strict` while opening zero tracked files.
+
+```sh
+skiptrace audit --repo . --observations runs.jsonl \
+  --rules filters.yml --strict \
+  --require-job package --require-job docs=print \
+  --min-paths 3 --json
+```
+
+## Machine-readable evidence and SARIF
+
+- **`--evidence FILE`** writes a `thulite-evidence-v1` JSON artifact containing `outcome` (`"pass" | "miss" | "unknown"`), `complete` (boolean), `tool` metadata (including `strace_version` under `run`), structured `claims`, and explicit machine-readable `non_claims` (including `does_not_authorize_skipping_jobs`).
+- **`--sarif FILE`** writes SARIF 2.1.0 (`SKIPTRACE001` for selector misses, `SKIPTRACE002` for ghost misses, `SKIPTRACE003` for evidence gaps/errors) with `invocations[0].executionSuccessful: false` whenever the audit exits `2`.
+
+### GitHub Actions (`action.yml`)
+
+Use the repository's composite action to run `skiptrace` in CI and emit `thulite-evidence-v1` and SARIF artifacts:
 
 ```yaml
-- name: Audit path filters
-  run: |
-    skiptrace audit --repo . \
-      --observations observations.jsonl \
-      --selector-cmd ./ci/selected-jobs \
-      --strict \
-      --require-job package \
-      --require-job docs=print \
-      --json
+- name: Audit CI path filters
+  uses: ./
+  with:
+    repo: .
+    job: check
+    github-workflow: .github/workflows/ci.yml
+    command: cargo test --locked --offline
+    strict: 'true'
+    min-paths: '5'
+    ghosts: 'true'
+    explain: 'true'
+    suggest: 'true'
+    evidence: skiptrace-evidence.json
+    sarif: skiptrace.sarif
 ```
 
-The Rust library exposes `Repository`, `trace::import`, `observations`, `Rules`,
-`External`, `Selector`, `audit`, `JobSpec`, `Policy` and `Report::apply_policy`.
-Both the library and CLI use only the Rust
-standard library. Copyright 2026 Thulite Technologies. Licensed under MIT or Apache-2.0.
+## Inputs and manual `observe` workflow
+
+**Checkout.** Use the same filesystem layout, tracked tree, and symlink targets as the capture. `--repo` defaults to `git ls-files --cached -z`; pass `--manifest FILE` for exported trees without `.git`.
+
+**Canonical JSONL.** One JSON object per run (`revision`, `job_id`, `feature_set`, `observed_paths`, optional `ghost_paths`, `trace_complete`):
+
+```json
+{"revision":"a1b2c3","job_id":"package","feature_set":["print"],"observed_paths":["assets/menu.font"],"ghost_paths":[".cargo/config.toml"],"trace_complete":true}
+```
+
+**Manual `observe` -> `audit`.** You can still capture with `strace` manually and import via `skiptrace observe --repo . --trace FILE --job ID --revision REV [--ghosts] [--allow-nonzero-root] [--out JSONL]`.
+
+## Exit status
+
+- **0** — all checked tracked inputs were covered (and all ghost probes covered when `--fail-on-ghosts` is active); for `observe` / capture-only `run`, import succeeded.
+- **1** — at least one checked tracked input was missed by its selector (or an uncovered ghost probe with `--fail-on-ghosts`).
+- **2** — invalid usage, parse/extraction error, incomplete trace, selector error, or strict evidence gap (`--strict`, `--require-job`, `--min-paths`). Exit `2` always takes precedence over a miss; counterexamples from checked inputs remain in the report.
+
+## Rust library
+
+The library exposes `Repository`, `trace::import`, `trace::import_with_options`, `trace::ImportOptions`, `observations`, `observation_lines`, `Rules`, `GlobDialect`, `MatchReason`, `External`, `Selector`, `extract_github_workflow`, `WorkflowEvent`, `audit`, `audit_with_options`, `AuditOptions`, `JobSpec`, `Policy`, `Report::apply_policy`, `evidence::to_thulite_evidence_v1`, and `evidence::to_sarif`. Both the library and CLI use `#![forbid(unsafe_code)]` and zero external crates. Copyright 2026 Thulite Technologies. Licensed under MIT or Apache-2.0.

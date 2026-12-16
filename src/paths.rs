@@ -63,6 +63,10 @@ impl Repository {
         self.tracked.contains(name)
     }
 
+    pub fn tracked_paths(&self) -> &BTreeSet<String> {
+        &self.tracked
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -85,6 +89,67 @@ impl Repository {
     ) -> Result<PathBuf> {
         let mut links = 0;
         self.walk(&self.root.join(path), follow, seen, &mut links)
+    }
+
+    /// Normalize a failed (`ENOENT`) lookup relative to the repository root without
+    /// requiring the missing target to exist. Returns `None` for paths outside the
+    /// checkout, `.git` internals, already-tracked files, or unresolvable links.
+    pub(crate) fn resolve_ghost(&self, path: &Path) -> Option<String> {
+        let mut links = 0;
+        let normalized = self.walk_ghost(&self.root.join(path), &mut links)?;
+        let relative = normalized.strip_prefix(&self.root).ok()?;
+        let name = relative.to_str()?;
+        if name.is_empty()
+            || name.contains('\0')
+            || name == ".git"
+            || name.starts_with(".git/")
+            || self.tracked.contains(name)
+            || name.split('/').any(|c| matches!(c, "" | "." | ".."))
+        {
+            return None;
+        }
+        Some(name.to_owned())
+    }
+
+    fn walk_ghost(&self, path: &Path, links: &mut usize) -> Option<PathBuf> {
+        let mut here = PathBuf::new();
+        let mut missing = false;
+        for part in path.components() {
+            match part {
+                Component::RootDir => here.push("/"),
+                Component::CurDir => (),
+                Component::ParentDir => {
+                    here.pop();
+                }
+                Component::Normal(name) => {
+                    here.push(name);
+                    if here.starts_with("/proc") {
+                        return None;
+                    }
+                    if missing {
+                        continue;
+                    }
+                    match fs::symlink_metadata(&here) {
+                        Ok(m) if m.is_symlink() => {
+                            *links += 1;
+                            if *links > 40 {
+                                return None;
+                            }
+                            let target = fs::read_link(&here).ok()?;
+                            here.pop();
+                            here = self.walk_ghost(&here.join(target), links)?;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            missing = true;
+                        }
+                        Err(_) => return None,
+                        Ok(_) => (),
+                    }
+                }
+                Component::Prefix(_) => return None,
+            }
+        }
+        Some(here)
     }
 
     fn walk(

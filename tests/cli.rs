@@ -619,3 +619,749 @@ fn strict_profile_separates_absent_incomplete_and_misses() {
     assert_eq!(observe.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&observe.stderr).contains("apply to audit"));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_child_nonzero_and_signal_killed_helper_survive() {
+    let f = Fixture::new();
+    f.write("README.md", "hello\n");
+    f.write("Cargo.toml", "[package]\n");
+    f.git_track("README.md");
+    f.git_track("Cargo.toml");
+
+    // 1) Child grep exits 1 inside `|| true`, then cat opens Cargo.toml.
+    f.write("rules", "check:\n  - 'README.md'\n");
+    let miss = check(
+        Command::new(BIN)
+            .current_dir(&f.0)
+            .args([
+                "run",
+                "--repo",
+                ".",
+                "--job",
+                "check",
+                "--revision",
+                "rev1",
+                "--rules",
+                "rules",
+                "--explain",
+                "--suggest",
+                "--",
+                "sh",
+                "-c",
+                "grep -q nonexistent README.md || true; cat Cargo.toml >/dev/null",
+            ])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert!(miss.contains("job check opened Cargo.toml"), "{miss}");
+    assert!(
+        miss.contains("Before: 1 misses -> After: 0 misses"),
+        "{miss}"
+    );
+    assert!(
+        miss.contains("Additional tracked paths selected: 1 (0 collateral)"),
+        "{miss}"
+    );
+
+    // 2) Signal-killed orphan helper alongside a tracked read still succeeds cleanly.
+    f.write("rules", "check:\n  - 'README.md'\n  - 'Cargo.toml'\n");
+    let ok = check(
+        Command::new(BIN)
+            .current_dir(&f.0)
+            .args([
+                "run",
+                "--repo",
+                ".",
+                "--job",
+                "check",
+                "--revision",
+                "rev1",
+                "--rules",
+                "rules",
+                "--",
+                "sh",
+                "-c",
+                "(sleep 5 & pid=$!; kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null || true); grep -q nonexistent README.md || true; cat Cargo.toml >/dev/null",
+            ])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(
+        ok.contains("checked 2 paths, covered 2, misses 0, unknown traces 0"),
+        "{ok}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_multithreaded_eight_readers_via_skiptrace_run() {
+    let f = Fixture::new();
+    let names: Vec<String> = (0..8).map(|i| format!("src/mod_{i}.rs")).collect();
+    fs::create_dir_all(f.0.join("src")).unwrap();
+    for name in &names {
+        f.write(name, &format!("// {name}\n"));
+        f.git_track(name);
+    }
+
+    let reader_py = r#"import threading
+files = [f"src/mod_{i}.rs" for i in range(8)]
+def worker(path):
+    for _ in range(15):
+        with open(path) as handle:
+            handle.read()
+threads = [threading.Thread(target=worker, args=(p,)) for p in files]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+"#;
+
+    // Filter misses src/mod_7.rs via negation.
+    f.write("rules", "build:\n  - 'src/**'\n  - '!src/mod_7.rs'\n");
+    let keep = f.0.join("kept.trace");
+    let miss = check(
+        Command::new(BIN)
+            .current_dir(&f.0)
+            .args([
+                "run",
+                "--repo",
+                ".",
+                "--job",
+                "build",
+                "--revision",
+                "mt1",
+                "--rules",
+                "rules",
+                "--keep-trace",
+                keep.to_str().unwrap(),
+                "--explain",
+                "--suggest",
+                "--",
+                "python3",
+                "-IS",
+                "-c",
+                reader_py,
+            ])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert!(keep.exists(), "--keep-trace must preserve raw capture");
+    assert!(miss.contains("job build opened src/mod_7.rs"), "{miss}");
+    assert!(
+        miss.contains("excluded by negation rule '!src/mod_7.rs' at line 3"),
+        "{miss}"
+    );
+    assert!(
+        miss.contains("Before: 1 misses -> After: 0 misses"),
+        "{miss}"
+    );
+    assert!(
+        miss.contains("checked 8 paths, covered 7, misses 1, unknown traces 0"),
+        "{miss}"
+    );
+
+    // Full filter passes cleanly with exit 0 and writes JSONL via --out.
+    f.write("rules", "build:\n  - 'src/**'\n");
+    let jsonl = f.0.join("obs.jsonl");
+    let ok = check(
+        Command::new(BIN)
+            .current_dir(&f.0)
+            .args([
+                "run",
+                "--repo",
+                ".",
+                "--job",
+                "build",
+                "--revision",
+                "mt1",
+                "--rules",
+                "rules",
+                "--out",
+                jsonl.to_str().unwrap(),
+                "--strict",
+                "--min-paths",
+                "8",
+                "--",
+                "python3",
+                "-IS",
+                "-c",
+                reader_py,
+            ])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(
+        ok.contains("checked 8 paths, covered 8, misses 0, unknown traces 0"),
+        "{ok}"
+    );
+    let saved = fs::read_to_string(&jsonl).unwrap();
+    assert!(saved.contains(r#""trace_complete":true"#), "{saved}");
+    assert!(saved.contains("src/mod_7.rs"), "{saved}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_skiptrace_run_ghosts_evidence_sarif_and_root_exit_policy() {
+    let f = Fixture::new();
+    f.git_track("assets/index");
+    f.write("rules", "build:\n  - 'assets/**'\n");
+
+    let ev_path = f.0.join("evidence.json");
+    let sarif_path = f.0.join("report.sarif");
+
+    // Probes .cargo/config.toml (ENOENT) while reading covered assets/index.
+    let probe_cmd = "cat assets/index >/dev/null; test -f .cargo/config.toml || true";
+    let ok_with_ghost = check(
+        Command::new(BIN)
+            .current_dir(&f.0)
+            .args([
+                "run",
+                "--repo",
+                ".",
+                "--job",
+                "build",
+                "--revision",
+                "g1",
+                "--rules",
+                "rules",
+                "--ghosts",
+                "--explain",
+                "--evidence",
+                ev_path.to_str().unwrap(),
+                "--sarif",
+                sarif_path.to_str().unwrap(),
+                "--",
+                "sh",
+                "-c",
+                probe_cmd,
+            ])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(
+        ok_with_ghost.contains(
+            "GHOST MISS: job build probed .cargo/config.toml (ENOENT); creating this file would NOT trigger job build"
+        ),
+        "{ok_with_ghost}"
+    );
+    let ev = fs::read_to_string(&ev_path).unwrap();
+    assert!(ev.contains(r#""schema":"thulite-evidence-v1""#), "{ev}");
+    assert!(ev.contains(r#""outcome":"pass""#), "{ev}");
+    assert!(ev.contains(r#""complete":true"#), "{ev}");
+    assert!(ev.contains(r#""does_not_authorize_skipping_jobs""#), "{ev}");
+    assert!(ev.contains(r#""strace_version":"#), "{ev}");
+    let sarif = fs::read_to_string(&sarif_path).unwrap();
+    assert!(sarif.contains(r#""version":"2.1.0""#), "{sarif}");
+    assert!(sarif.contains(r#""executionSuccessful":true"#), "{sarif}");
+    assert!(sarif.contains(r#""ruleId":"SKIPTRACE002""#), "{sarif}");
+
+    // Opt-in --fail-on-ghosts turns the uncovered ghost probe into exit 1.
+    let fail_ghost = check(
+        Command::new(BIN)
+            .current_dir(&f.0)
+            .args([
+                "run",
+                "--repo",
+                ".",
+                "--job",
+                "build",
+                "--revision",
+                "g1",
+                "--rules",
+                "rules",
+                "--fail-on-ghosts",
+                "--",
+                "sh",
+                "-c",
+                probe_cmd,
+            ])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert!(
+        fail_ghost.contains("GHOST MISS: job build probed .cargo/config.toml (ENOENT)"),
+        "{fail_ghost}"
+    );
+
+    // Nonzero root command fails with exit 2 and SARIF executionSuccessful: false,
+    // unless --allow-nonzero-root is supplied.
+    let fail_root = check(
+        Command::new(BIN)
+            .current_dir(&f.0)
+            .args([
+                "run",
+                "--repo",
+                ".",
+                "--job",
+                "build",
+                "--revision",
+                "g1",
+                "--rules",
+                "rules",
+                "--evidence",
+                ev_path.to_str().unwrap(),
+                "--sarif",
+                sarif_path.to_str().unwrap(),
+                "--",
+                "sh",
+                "-c",
+                "cat assets/index >/dev/null; exit 3",
+            ])
+            .output()
+            .unwrap(),
+        2,
+    );
+    assert!(fail_root.contains("unknown_traces 1") || fail_root.contains("unknown traces 1"));
+    let ev2 = fs::read_to_string(&ev_path).unwrap();
+    assert!(ev2.contains(r#""outcome":"unknown""#), "{ev2}");
+    assert!(ev2.contains(r#""complete":false"#), "{ev2}");
+    let sarif2 = fs::read_to_string(&sarif_path).unwrap();
+    assert!(
+        sarif2.contains(r#""executionSuccessful":false"#),
+        "{sarif2}"
+    );
+    assert!(sarif2.contains(r#""exitCode":2"#), "{sarif2}");
+
+    check(
+        Command::new(BIN)
+            .current_dir(&f.0)
+            .args([
+                "run",
+                "--repo",
+                ".",
+                "--job",
+                "build",
+                "--revision",
+                "g1",
+                "--rules",
+                "rules",
+                "--allow-nonzero-root",
+                "--",
+                "sh",
+                "-c",
+                "cat assets/index >/dev/null; exit 3",
+            ])
+            .output()
+            .unwrap(),
+        0,
+    );
+}
+
+#[test]
+fn github_glob_dialect_character_classes_and_question_mark_rules() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.0.join("docs/guide")).unwrap();
+    fs::create_dir_all(f.0.join("src")).unwrap();
+    for path in [
+        "src/app.js",
+        "src/mod_a1.rs",
+        "docs/guide/intro.md",
+        "docs/color.md",
+        "docs/colour.md",
+        "docs/colouXr.md",
+    ] {
+        f.write(path, "data\n");
+    }
+    f.write(
+        "tracked",
+        "src/app.js\nsrc/mod_a1.rs\ndocs/guide/intro.md\ndocs/color.md\ndocs/colour.md\ndocs/colouXr.md\n",
+    );
+    f.write(
+        "runs",
+        r#"{"revision":"gh1","job_id":"web","feature_set":[],"observed_paths":["src/app.js","src/mod_a1.rs","docs/guide/intro.md","docs/color.md","docs/colour.md","docs/colouXr.md"],"trace_complete":true}"#,
+    );
+    f.write(
+        "rules",
+        "web:\n  - '**.js'\n  - 'docs/**.md'\n  - 'src/mod_[ab][0-9].rs'\n  - '!docs/colouXr.md'\n",
+    );
+    // In github dialect: **.js, docs/**.md, [ab][0-9] all work cleanly!
+    let gh_miss = check(
+        f.cmd("audit")
+            .args([
+                "--observations",
+                "runs",
+                "--rules",
+                "rules",
+                "--glob-dialect",
+                "github",
+                "--explain",
+            ])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert!(
+        gh_miss.contains("job web opened docs/colouXr.md"),
+        "{gh_miss}"
+    );
+    assert!(
+        gh_miss.contains("excluded by negation rule '!docs/colouXr.md' at line 5"),
+        "{gh_miss}"
+    );
+    assert!(
+        gh_miss.contains("checked 6 paths, covered 5, misses 1"),
+        "{gh_miss}"
+    );
+
+    // Demonstrate explicit `?` difference: in GitHub dialect, `docs/colou?r.md`
+    // matches `color.md` and `colour.md`, NOT `colouXr.md`.
+    f.write(
+        "rules",
+        "web:\n  - '**.js'\n  - 'src/mod_[ab][0-9].rs'\n  - 'docs/guide/**.md'\n  - 'docs/colou?r.md'\n",
+    );
+    let q_miss = check(
+        f.cmd("audit")
+            .args([
+                "--observations",
+                "runs",
+                "--rules",
+                "rules",
+                "--glob-dialect",
+                "github",
+            ])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert!(
+        q_miss.contains("job web opened docs/colouXr.md"),
+        "{q_miss}"
+    );
+    assert!(
+        q_miss.contains("checked 6 paths, covered 5, misses 1"),
+        "{q_miss}"
+    );
+
+    // Malformed GitHub pattern (unclosed `[`) fails closed with exit 2.
+    f.write("rules", "web:\n  - 'src/mod_[ab.rs'\n");
+    check(
+        f.cmd("audit")
+            .args([
+                "--observations",
+                "runs",
+                "--rules",
+                "rules",
+                "--glob-dialect",
+                "github",
+            ])
+            .output()
+            .unwrap(),
+        2,
+    );
+}
+
+#[test]
+fn suggest_refusal_min_paths_and_base_rules_diff_cli() {
+    let f = Fixture::new();
+    f.write("assets/wild?.font", "q");
+    f.write(
+        "tracked",
+        "assets/index\nassets/type/menu.font\nassets/wild?.font\n",
+    );
+    f.write(
+        "runs",
+        r#"{"revision":"r1","job_id":"package","feature_set":[],"observed_paths":["assets/wild?.font"],"trace_complete":true}"#,
+    );
+    f.rules("src/**");
+
+    // Default dialect refuses to suggest literal rule for path containing `?` (fail closed).
+    let refused = check(
+        f.cmd("audit")
+            .args([
+                "--observations",
+                "runs",
+                "--rules",
+                "rules",
+                "--explain",
+                "--suggest",
+            ])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert!(refused.contains("suggestion refused:"), "{refused}");
+    assert!(refused.contains("assets/wild?.font"), "{refused}");
+
+    // GitHub dialect escapes `\?` faithfully and replays to 0 misses with 0 collateral.
+    let escaped = check(
+        f.cmd("audit")
+            .args([
+                "--observations",
+                "runs",
+                "--rules",
+                "rules",
+                "--glob-dialect",
+                "github",
+                "--explain",
+                "--suggest",
+            ])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert!(escaped.contains(r"- 'assets/wild\?.font'"), "{escaped}");
+    assert!(
+        escaped.contains("Before: 1 misses -> After: 0 misses"),
+        "{escaped}"
+    );
+    assert!(
+        escaped.contains("Additional tracked paths selected: 1 (0 collateral)"),
+        "{escaped}"
+    );
+
+    // --base-rules comparison mode classifies newly missed, previously missed, newly covered.
+    f.write(
+        "runs",
+        r#"{"revision":"r1","job_id":"package","feature_set":[],"observed_paths":["assets/index","assets/type/menu.font"],"trace_complete":true}"#,
+    );
+    f.write("old.yml", "package:\n  - 'assets/index'\n");
+    f.write("new.yml", "package:\n  - 'assets/type/**'\n");
+    let diff = check(
+        f.cmd("audit")
+            .args([
+                "--observations",
+                "runs",
+                "--base-rules",
+                "old.yml",
+                "--rules",
+                "new.yml",
+            ])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert!(
+        diff.contains("diff newly missed: job package opened assets/index"),
+        "{diff}"
+    );
+    assert!(
+        diff.contains("diff newly covered: job package opened assets/type/menu.font"),
+        "{diff}"
+    );
+    assert!(
+        diff.contains("diff: newly missed 1, previously missed 0, newly covered 1"),
+        "{diff}"
+    );
+
+    // --min-paths enforces per-required-job evidence floor under --strict.
+    f.write(
+        "rules",
+        "docs:\n  - 'assets/**'\npackage:\n  - 'assets/**'\n",
+    );
+    f.write(
+        "runs",
+        &format!(
+            "{}\n{}\n",
+            row("docs", r#""assets/index","assets/type/menu.font""#, "true"),
+            row("package", r#""assets/index""#, "true")
+        ),
+    );
+    let floor_fail = check(
+        f.cmd("audit")
+            .args([
+                "--observations",
+                "runs",
+                "--rules",
+                "rules",
+                "--strict",
+                "--require-job",
+                "package",
+                "--min-paths",
+                "2",
+            ])
+            .output()
+            .unwrap(),
+        2,
+    );
+    assert!(
+        floor_fail.contains("evidence: job package checked 1 paths (minimum 2)"),
+        "{floor_fail}"
+    );
+    check(
+        f.cmd("audit")
+            .args([
+                "--observations",
+                "runs",
+                "--rules",
+                "rules",
+                "--strict",
+                "--require-job",
+                "docs",
+                "--min-paths",
+                "2",
+            ])
+            .output()
+            .unwrap(),
+        0,
+    );
+}
+
+#[test]
+fn github_workflow_extractor_cli_and_fail_closed_refusal() {
+    let f = Fixture::new();
+    f.write(
+        "runs",
+        r#"{"revision":"wf1","job_id":"build","feature_set":[],"observed_paths":["assets/index","assets/type/menu.font"],"trace_complete":true}"#,
+    );
+    f.write(
+        "ci.yml",
+        r#"name: ci
+on:
+  pull_request:
+    paths:
+      - 'assets/index'
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"#,
+    );
+    let miss = check(
+        f.cmd("audit")
+            .args([
+                "--observations",
+                "runs",
+                "--github-workflow",
+                "ci.yml",
+                "--explain",
+                "--suggest",
+            ])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert!(
+        miss.contains("job build opened assets/type/menu.font"),
+        "{miss}"
+    );
+    assert!(
+        miss.contains("Before: 1 misses -> After: 0 misses"),
+        "{miss}"
+    );
+
+    // Dynamic job `if:` condition must fail closed with exit 2.
+    f.write(
+        "dynamic.yml",
+        r#"on:
+  pull_request:
+    paths: ['assets/**']
+jobs:
+  build:
+    if: ${{ needs.changes.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+"#,
+    );
+    check(
+        f.cmd("audit")
+            .args(["--observations", "runs", "--github-workflow", "dynamic.yml"])
+            .output()
+            .unwrap(),
+        2,
+    );
+}
+
+#[test]
+fn quick_demo_runs_without_strace() {
+    let demo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/quick-demo");
+    let out = check(
+        Command::new(BIN)
+            .args([
+                "audit",
+                "--repo",
+                demo.to_str().unwrap(),
+                "--manifest",
+                demo.join("manifest.txt").to_str().unwrap(),
+                "--observations",
+                demo.join("observations.jsonl").to_str().unwrap(),
+                "--rules",
+                demo.join("filters.yml").to_str().unwrap(),
+                "--explain",
+                "--suggest",
+                "--ghosts",
+            ])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert!(out.contains("job package opened assets/menu.font"), "{out}");
+    assert!(
+        out.contains(
+            "GHOST MISS: job package probed .cargo/config.toml (ENOENT); creating this file would NOT trigger job package"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("Before: 1 misses -> After: 0 misses"), "{out}");
+    assert!(
+        out.contains("Additional tracked paths selected: 1 (0 collateral)"),
+        "{out}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_skiptrace_run_cargo_metadata_and_json_outputs() {
+    let f = Fixture::new();
+    let repo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    f.write("rules", "check:\n  - 'src/**'\n");
+    let ev = f.0.join("ev.json");
+    let sarif = f.0.join("out.sarif");
+    let report_json = check(
+        Command::new(BIN)
+            .args([
+                "run",
+                "--repo",
+                repo_dir.to_str().unwrap(),
+                "--job",
+                "check",
+                "--revision",
+                "head",
+                "--rules",
+                f.0.join("rules").to_str().unwrap(),
+                "--explain",
+                "--suggest",
+                "--ghosts",
+                "--json",
+                "--evidence",
+                ev.to_str().unwrap(),
+                "--sarif",
+                sarif.to_str().unwrap(),
+                "--",
+                "cargo",
+                "metadata",
+                "--format-version",
+                "1",
+                "--no-deps",
+            ])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert!(
+        report_json.contains(r#""path":"Cargo.toml""#),
+        "{report_json}"
+    );
+    assert!(
+        report_json.contains(r#"".cargo/config.toml""#),
+        "{report_json}"
+    );
+    assert!(report_json.contains(r#""after_misses":0"#), "{report_json}");
+    f.write("report.json", &report_json);
+
+    // Validate all three JSON outputs are strictly valid RFC 8259 JSON.
+    for path in [f.0.join("report.json"), ev, sarif] {
+        let status = Command::new("python3")
+            .args(["-m", "json.tool", path.to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "invalid JSON in {}", path.display());
+    }
+}

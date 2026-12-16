@@ -1,0 +1,170 @@
+name: 'skiptrace'
+description: 'Audit CI path filters against observed job inputs and ENOENT ghost probes'
+branding:
+  icon: 'shield'
+  color: 'gray-dark'
+
+inputs:
+  repo:
+    description: 'Repository checkout root directory'
+    required: false
+    default: '.'
+  job:
+    description: 'Job ID to capture or require (required when running a command)'
+    required: false
+    default: ''
+  observations:
+    description: 'Existing canonical JSONL observations file (skips strace capture when set)'
+    required: false
+    default: ''
+  command:
+    description: 'Shell command to execute under skiptrace run when observations is empty'
+    required: false
+    default: ''
+  rules:
+    description: 'Path to skiptrace rules file'
+    required: false
+    default: ''
+  github-workflow:
+    description: 'Path to GitHub Actions workflow YAML to extract static paths/paths-ignore'
+    required: false
+    default: ''
+  workflow-event:
+    description: 'Optional trigger disambiguator (push or pull_request) for --github-workflow'
+    required: false
+    default: ''
+  selector-cmd:
+    description: 'Executable path selector (alternative to rules/github-workflow)'
+    required: false
+    default: ''
+  glob-dialect:
+    description: 'Glob dialect (default or github)'
+    required: false
+    default: ''
+  base-rules:
+    description: 'Optional OLD rules file to classify newly missed, previously missed, and newly covered paths'
+    required: false
+    default: ''
+  strict:
+    description: 'Fail with exit 2 on missing evidence or absent required jobs'
+    required: false
+    default: 'true'
+  require-job:
+    description: 'Optional required job specification (JOB or JOB=feat,feat)'
+    required: false
+    default: ''
+  min-paths:
+    description: 'Minimum unique tracked paths per required job under --strict'
+    required: false
+    default: ''
+  ghosts:
+    description: 'Capture and report uncovered ENOENT ghost probes inside the repository root'
+    required: false
+    default: 'false'
+  fail-on-ghosts:
+    description: 'Exit 1 when uncovered ENOENT ghost probes are found (implies ghosts)'
+    required: false
+    default: 'false'
+  explain:
+    description: 'Print rule-line provenance for misses'
+    required: false
+    default: 'true'
+  suggest:
+    description: 'Compute and replay minimal faithful literal rule suggestions with blast radius'
+    required: false
+    default: 'true'
+  evidence:
+    description: 'Optional file path for thulite-evidence-v1 JSON output'
+    required: false
+    default: ''
+  sarif:
+    description: 'Optional file path for SARIF 2.1.0 output'
+    required: false
+    default: ''
+  skiptrace-bin:
+    description: 'Path to skiptrace executable'
+    required: false
+    default: 'skiptrace'
+
+outputs:
+  exit-code:
+    description: 'skiptrace exit code (0=covered, 1=miss, 2=unknown/evidence gap)'
+    value: ${{ steps.audit.outputs.exit-code }}
+  evidence-path:
+    description: 'Path to written thulite-evidence-v1 JSON file, if requested'
+    value: ${{ steps.audit.outputs.evidence-path }}
+  sarif-path:
+    description: 'Path to written SARIF 2.1.0 file, if requested'
+    value: ${{ steps.audit.outputs.sarif-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - id: audit
+      shell: bash
+      env:
+        INPUT_BIN: ${{ inputs.skiptrace-bin }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_JOB: ${{ inputs.job }}
+        INPUT_OBSERVATIONS: ${{ inputs.observations }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_RULES: ${{ inputs.rules }}
+        INPUT_WORKFLOW: ${{ inputs.github-workflow }}
+        INPUT_WORKFLOW_EVENT: ${{ inputs.workflow-event }}
+        INPUT_SELECTOR_CMD: ${{ inputs.selector-cmd }}
+        INPUT_GLOB_DIALECT: ${{ inputs.glob-dialect }}
+        INPUT_BASE_RULES: ${{ inputs.base-rules }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_REQUIRE_JOB: ${{ inputs.require-job }}
+        INPUT_MIN_PATHS: ${{ inputs.min-paths }}
+        INPUT_GHOSTS: ${{ inputs.ghosts }}
+        INPUT_FAIL_ON_GHOSTS: ${{ inputs.fail-on-ghosts }}
+        INPUT_EXPLAIN: ${{ inputs.explain }}
+        INPUT_SUGGEST: ${{ inputs.suggest }}
+        INPUT_EVIDENCE: ${{ inputs.evidence }}
+        INPUT_SARIF: ${{ inputs.sarif }}
+      run: |
+        set -euo pipefail
+        args=()
+        if [ -n "$INPUT_OBSERVATIONS" ]; then
+          args+=(audit --repo "$INPUT_REPO" --observations "$INPUT_OBSERVATIONS")
+        elif [ -n "$INPUT_COMMAND" ]; then
+          if [ -z "$INPUT_JOB" ]; then
+            echo "skiptrace action: 'job' input is required when 'command' is set" >&2
+            exit 2
+          fi
+          args+=(run --repo "$INPUT_REPO" --job "$INPUT_JOB")
+        else
+          echo "skiptrace action: set either 'observations' or 'command'" >&2
+          exit 2
+        fi
+
+        [ -n "$INPUT_RULES" ] && args+=(--rules "$INPUT_RULES")
+        [ -n "$INPUT_WORKFLOW" ] && args+=(--github-workflow "$INPUT_WORKFLOW")
+        [ -n "$INPUT_WORKFLOW_EVENT" ] && args+=(--workflow-event "$INPUT_WORKFLOW_EVENT")
+        [ -n "$INPUT_SELECTOR_CMD" ] && args+=(--selector-cmd "$INPUT_SELECTOR_CMD")
+        [ -n "$INPUT_GLOB_DIALECT" ] && args+=(--glob-dialect "$INPUT_GLOB_DIALECT")
+        [ -n "$INPUT_BASE_RULES" ] && args+=(--base-rules "$INPUT_BASE_RULES")
+        [ "$INPUT_STRICT" = "true" ] && args+=(--strict)
+        [ -n "$INPUT_REQUIRE_JOB" ] && args+=(--require-job "$INPUT_REQUIRE_JOB")
+        [ -n "$INPUT_MIN_PATHS" ] && args+=(--min-paths "$INPUT_MIN_PATHS")
+        [ "$INPUT_GHOSTS" = "true" ] && args+=(--ghosts)
+        [ "$INPUT_FAIL_ON_GHOSTS" = "true" ] && args+=(--fail-on-ghosts)
+        [ "$INPUT_EXPLAIN" = "true" ] && args+=(--explain)
+        [ "$INPUT_SUGGEST" = "true" ] && args+=(--suggest)
+        [ -n "$INPUT_EVIDENCE" ] && args+=(--evidence "$INPUT_EVIDENCE")
+        [ -n "$INPUT_SARIF" ] && args+=(--sarif "$INPUT_SARIF")
+
+        if [ -z "$INPUT_OBSERVATIONS" ]; then
+          args+=(-- sh -c "$INPUT_COMMAND")
+        fi
+
+        set +e
+        "$INPUT_BIN" "${args[@]}"
+        code=$?
+        set -e
+
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        echo "evidence-path=$INPUT_EVIDENCE" >> "$GITHUB_OUTPUT"
+        echo "sarif-path=$INPUT_SARIF" >> "$GITHUB_OUTPUT"
+        exit "$code"

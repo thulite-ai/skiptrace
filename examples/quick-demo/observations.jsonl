@@ -1,0 +1,1 @@
+{"revision":"demo-rev","job_id":"package","feature_set":["print"],"observed_paths":["assets/menu.font","src/app.txt"],"ghost_paths":[".cargo/config.toml","build.rs"],"trace_complete":true}

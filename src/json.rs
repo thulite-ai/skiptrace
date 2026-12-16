@@ -111,8 +111,8 @@ impl Parser<'_> {
     }
 
     fn observation(&mut self) -> Result<Observation> {
-        let (mut rev, mut job, mut features, mut paths, mut complete) =
-            (None, None, None, None, None);
+        let (mut rev, mut job, mut features, mut paths, mut ghosts, mut complete) =
+            (None, None, None, None, None, None);
         let mut seen = BTreeSet::new();
         self.need("{")?;
         loop {
@@ -126,6 +126,7 @@ impl Parser<'_> {
                 "job_id" => job = Some(self.string()?),
                 "feature_set" => features = Some(self.strings()?),
                 "observed_paths" => paths = Some(self.strings()?),
+                "ghost_paths" => ghosts = Some(self.strings()?),
                 "trace_complete" => {
                     complete = Some(if self.eat("true") {
                         true
@@ -150,6 +151,7 @@ impl Parser<'_> {
             job_id: job.ok_or("missing job_id")?,
             feature_set: features.ok_or("missing feature_set")?,
             observed_paths: paths.ok_or("missing observed_paths")?,
+            ghost_paths: ghosts.unwrap_or_default(),
             trace_complete: complete.ok_or("missing trace_complete")?,
         };
         obs.validate()?;

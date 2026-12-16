@@ -7,8 +7,22 @@ use std::{
     rc::Rc,
 };
 
+/// Options controlling how a raw Linux `strace` stream is imported.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportOptions {
+    /// Allow the root traced process to exit with a nonzero exit code without
+    /// marking the trace incomplete.
+    pub allow_nonzero_root: bool,
+    /// Record failed `ENOENT` read/stat lookups inside the repository root as
+    /// `ghost_paths`.
+    pub capture_ghosts: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct Capture {
     pub paths: BTreeSet<String>,
+    pub ghost_paths: BTreeSet<String>,
+    pub root_exit_code: Option<i32>,
     pub error: Option<String>,
 }
 
@@ -18,9 +32,188 @@ struct Descriptor {
     close_on_exec: bool,
 }
 
+#[derive(Clone)]
+struct CwdState {
+    path: PathBuf,
+    shared: bool,
+    last_mutation_end: Option<usize>,
+    last_unannotated_read_end: Option<usize>,
+    /// `(mutation_end, path_before_mutation)` so annotated `AT_FDCWD<...>` captured
+    /// before a concurrent `chdir` still validates against the checkout.
+    prior_paths: Vec<(usize, PathBuf)>,
+    ambiguous: bool,
+}
+
+impl CwdState {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            shared: false,
+            last_mutation_end: None,
+            last_unannotated_read_end: None,
+            prior_paths: Vec::new(),
+            ambiguous: false,
+        }
+    }
+
+    fn read_unannotated(&mut self, begin: usize, end: usize) -> Result<PathBuf> {
+        if self.shared {
+            if self.ambiguous || self.last_mutation_end.is_some_and(|me| me >= begin) {
+                return Err("ambiguous syscall ordering with shared process state".into());
+            }
+            self.last_unannotated_read_end = Some(
+                self.last_unannotated_read_end
+                    .map_or(end, |prev| prev.max(end)),
+            );
+        }
+        Ok(self.path.clone())
+    }
+
+    fn read_for_chdir(&self, begin: usize) -> Result<PathBuf> {
+        if self.shared && (self.ambiguous || self.last_mutation_end.is_some_and(|me| me >= begin)) {
+            return Err("ambiguous syscall ordering with shared process state".into());
+        }
+        Ok(self.path.clone())
+    }
+
+    fn mutate(&mut self, new_path: PathBuf, begin: usize, end: usize) -> Result<()> {
+        if self.shared {
+            if self.last_unannotated_read_end.is_some_and(|re| re >= begin) {
+                return Err("ambiguous syscall ordering with shared process state".into());
+            }
+            if self.last_mutation_end.is_some_and(|me| me >= begin) {
+                self.ambiguous = true;
+            }
+            self.prior_paths.push((end, self.path.clone()));
+            self.last_mutation_end = Some(self.last_mutation_end.map_or(end, |prev| prev.max(end)));
+        }
+        self.path = new_path;
+        Ok(())
+    }
+
+    fn check_observed(&self, observed: &Path, begin: usize) -> Result<()> {
+        if observed == self.path.as_path() {
+            return Ok(());
+        }
+        if self.shared
+            && self
+                .prior_paths
+                .iter()
+                .any(|(me, prior)| *me >= begin && observed == prior.as_path())
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "trace cwd {} differs from expected {} (check --repo and --cwd)",
+            observed.display(),
+            self.path.display()
+        ))
+    }
+}
+
+#[derive(Clone, Default)]
+struct FdState {
+    entries: BTreeMap<i32, Descriptor>,
+    shared: bool,
+    last_mutation_end: BTreeMap<i32, usize>,
+    last_unannotated_read_end: BTreeMap<i32, usize>,
+    ambiguous: BTreeSet<i32>,
+    /// `(mutation_end, lo, hi)` for `close_range` calls on a shared fd table.
+    bulk_mutations: Vec<(usize, u32, u32)>,
+}
+
+impl FdState {
+    fn note_mutation(
+        &mut self,
+        fd: i32,
+        begin: usize,
+        end: usize,
+        replaces_target: bool,
+    ) -> Result<()> {
+        if !self.shared {
+            return Ok(());
+        }
+        if self
+            .last_unannotated_read_end
+            .get(&fd)
+            .is_some_and(|&re| re >= begin)
+        {
+            return Err("ambiguous syscall ordering with shared process state".into());
+        }
+        let overlapped = self
+            .last_mutation_end
+            .get(&fd)
+            .is_some_and(|&me| me >= begin)
+            || self
+                .bulk_mutations
+                .iter()
+                .any(|&(me, lo, hi)| me >= begin && (lo..=hi).contains(&(fd as u32)));
+        if overlapped {
+            self.ambiguous.insert(fd);
+        } else if replaces_target {
+            self.ambiguous.remove(&fd);
+        }
+        self.last_mutation_end
+            .entry(fd)
+            .and_modify(|prev| *prev = (*prev).max(end))
+            .or_insert(end);
+        Ok(())
+    }
+
+    fn note_bulk_close(&mut self, lo: u32, hi: u32, begin: usize, end: usize) -> Result<()> {
+        if !self.shared {
+            return Ok(());
+        }
+        for (&fd, &re) in &self.last_unannotated_read_end {
+            if re >= begin && fd >= 0 && (lo..=hi).contains(&(fd as u32)) {
+                return Err("ambiguous syscall ordering with shared process state".into());
+            }
+        }
+        for (&fd, &me) in &self.last_mutation_end {
+            if me >= begin && fd >= 0 && (lo..=hi).contains(&(fd as u32)) {
+                self.ambiguous.insert(fd);
+            }
+        }
+        self.bulk_mutations.push((end, lo, hi));
+        Ok(())
+    }
+
+    fn read_unannotated(&mut self, fd: i32, begin: usize, end: usize) -> Result<Option<PathBuf>> {
+        if self.shared {
+            if self.ambiguous.contains(&fd)
+                || self
+                    .last_mutation_end
+                    .get(&fd)
+                    .is_some_and(|&me| me >= begin)
+                || (fd >= 0
+                    && self
+                        .bulk_mutations
+                        .iter()
+                        .any(|&(me, lo, hi)| me >= begin && (lo..=hi).contains(&(fd as u32))))
+            {
+                return Err("ambiguous syscall ordering with shared process state".into());
+            }
+            self.last_unannotated_read_end
+                .entry(fd)
+                .and_modify(|prev| *prev = (*prev).max(end))
+                .or_insert(end);
+        }
+        Ok(self.entries.get(&fd).map(|entry| entry.path.clone()))
+    }
+}
+
 struct Process {
-    cwd: Rc<RefCell<PathBuf>>,
-    fds: Rc<RefCell<BTreeMap<i32, Descriptor>>>,
+    cwd: Rc<RefCell<CwdState>>,
+    fds: Rc<RefCell<FdState>>,
+    dying: bool,
+}
+
+struct Event {
+    order: usize,
+    begin: usize,
+    end: usize,
+    pid: u32,
+    body: String,
 }
 
 fn event_pid(line: &str) -> Result<(u32, &str)> {
@@ -39,12 +232,11 @@ fn event_pid(line: &str) -> Result<(u32, &str)> {
 }
 
 // Install a spawned child at syscall entry: it can log events before the parent's
-// clone return. Other resumed calls are placed at return.
-fn events(input: &str) -> Result<Vec<(usize, u32, String)>> {
+// clone return. Other resumed calls are placed at return while preserving their
+// original `[begin, end]` span for shared-state overlap checks.
+fn events(input: &str) -> Result<Vec<Event>> {
     let mut out = Vec::new();
-    let mut pending = BTreeMap::new();
-    let mut last_state_line = None;
-    let mut last_ambiguous_resume = None;
+    let mut pending: BTreeMap<u32, (usize, &str)> = BTreeMap::new();
     // A single-process stderr trace has no PID prefix. Mixing formats leaves
     // the identity of the unlabelled process ambiguous.
     let numbered = input.lines().next().is_some_and(|line| {
@@ -70,66 +262,50 @@ fn events(input: &str) -> Result<Vec<(usize, u32, String)>> {
                 return Err("resumed syscall name mismatch".into());
             }
             let joined = format!("{start}{tail}");
-            // A clone sharing both tables can install its references at entry.
-            // Exit and wait calls do not read or change either table.
-            let shares_both = matches!(name, "clone" | "clone3")
-                && joined.contains("CLONE_FS")
-                && joined.contains("CLONE_FILES");
-            if !shares_both
-                && uses_process_state(name)
-                && last_state_line.is_some_and(|line| line > begin)
-            {
-                let (_, rest) = joined.split_once('(').ok_or("missing syscall arguments")?;
-                let (_, ret) = arguments_and_result(rest)?;
-                if !failed_result(ret)? {
-                    last_ambiguous_resume = Some(n);
-                }
-            }
-            let index = if matches!(name, "clone" | "clone3" | "fork" | "vfork") {
+            let order = if matches!(name, "clone" | "clone3" | "fork" | "vfork") {
                 begin
             } else {
                 n
             };
-            out.push((index, pid, joined));
+            out.push(Event {
+                order,
+                begin,
+                end: n,
+                pid,
+                body: joined,
+            });
         } else {
-            if pending.contains_key(&pid) && !body.starts_with("--- SIG") {
-                return Err("missing syscall resumption".into());
+            if let Some(&(_, start)) = pending.get(&pid) {
+                let pending_name = start.split_once('(').map(|p| p.0).unwrap_or("");
+                if body.starts_with("--- SIG") {
+                    // Signals can be delivered before a syscall resumes.
+                } else if body.starts_with("+++ killed by ") && body.ends_with(" +++") {
+                    // A process killed by a fatal signal never prints `<... resumed>`.
+                    pending.remove(&pid);
+                } else if body.starts_with("+++ exited with ")
+                    && body.ends_with(" +++")
+                    && matches!(pending_name, "wait4" | "waitid" | "exit" | "exit_group")
+                {
+                    // Sibling thread terminated by another thread's `exit_group`.
+                    pending.remove(&pid);
+                } else {
+                    return Err("missing syscall resumption".into());
+                }
             }
-            out.push((n, pid, body.to_owned()));
-        }
-        // Exits, waits and signal notices between entry and return cannot
-        // change the cwd or descriptors used by the pending call.
-        let name = body
-            .strip_prefix("<... ")
-            .unwrap_or(body)
-            .split(['(', ' '])
-            .next()
-            .unwrap_or("");
-        if uses_process_state(name) {
-            last_state_line = Some(n);
+            out.push(Event {
+                order: n,
+                begin: n,
+                end: n,
+                pid,
+                body: body.to_owned(),
+            });
         }
     }
     if !pending.is_empty() {
         return Err("unfinished syscall at end of trace".into());
     }
-    if let Some(resume) = last_ambiguous_resume
-        && out.iter().any(|(entry, _, body)| {
-            *entry <= resume
-                && (body.starts_with("clone(") || body.starts_with("clone3("))
-                && (body.contains("CLONE_FS") || body.contains("CLONE_FILES"))
-        })
-    {
-        return Err("ambiguous syscall ordering with shared process state".into());
-    }
-    out.sort_unstable_by_key(|e| e.0);
+    out.sort_unstable_by_key(|e| (e.order, e.end));
     Ok(out)
-}
-
-fn uses_process_state(name: &str) -> bool {
-    !matches!(
-        name,
-        "wait4" | "waitid" | "exit" | "exit_group" | "+++" | "---"
-    )
 }
 
 // Split only top-level arguments. Quoted strings, argv, structs and descriptor
@@ -209,6 +385,10 @@ fn failed_result(ret: &str) -> Result<bool> {
     }
 }
 
+fn is_enoent(ret: &str) -> bool {
+    ret.starts_with("-1 ENOENT (")
+}
+
 fn pathname(s: &str) -> Result<String> {
     let raw = s
         .strip_prefix('"')
@@ -280,53 +460,142 @@ fn descriptor_number(fd: &str) -> Result<i32> {
     number(fd.split_once('<').map_or(fd, |(value, _)| value))
 }
 
+fn annotated_path(fd: &str) -> Result<Option<PathBuf>> {
+    if let Some((_, rest)) = fd.split_once('<') {
+        let p = rest
+            .strip_suffix('>')
+            .ok_or("unfinished descriptor annotation")?;
+        if p.starts_with('/') && !p.contains(['<', '>']) && !p.ends_with(" (deleted)") {
+            return Ok(Some(decode_path(p)?.into()));
+        }
+        return Err(format!("unresolved descriptor {fd}"));
+    }
+    Ok(None)
+}
+
 impl Process {
-    fn base(&self, fd: &str) -> Result<PathBuf> {
-        if let Some((_, rest)) = fd.split_once('<') {
-            let p = rest
-                .strip_suffix('>')
-                .ok_or("unfinished descriptor annotation")?;
-            if p.starts_with('/') && !p.contains(['<', '>']) && !p.ends_with(" (deleted)") {
-                return Ok(decode_path(p)?.into());
-            }
-            return Err(format!("unresolved descriptor {fd}"));
+    fn base(&self, fd: &str, begin: usize, end: usize) -> Result<PathBuf> {
+        // When `strace -y` provides a kernel-resolved descriptor path annotation,
+        // trust it directly instead of relying on shared-table ordering.
+        if let Some(path) = annotated_path(fd)? {
+            return Ok(path);
         }
         if fd == "AT_FDCWD" {
-            return Ok(self.cwd.borrow().clone());
+            return self.cwd.borrow_mut().read_unannotated(begin, end);
         }
+        let num = descriptor_number(fd)?;
         self.fds
-            .borrow()
-            .get(&descriptor_number(fd)?)
-            .map(|entry| entry.path.clone())
+            .borrow_mut()
+            .read_unannotated(num, begin, end)?
             .ok_or_else(|| format!("unknown directory descriptor {fd} (use strace -y)"))
     }
+
+    fn base_for_ghost(&self, fd: &str) -> Option<PathBuf> {
+        if let Ok(Some(path)) = annotated_path(fd) {
+            return Some(path);
+        }
+        if fd == "AT_FDCWD" {
+            return Some(self.cwd.borrow().path.clone());
+        }
+        let num = descriptor_number(fd).ok()?;
+        self.fds
+            .borrow()
+            .entries
+            .get(&num)
+            .map(|entry| entry.path.clone())
+    }
+
     fn exec(&mut self) {
-        Rc::make_mut(&mut self.fds)
-            .get_mut()
-            .retain(|_, entry| !entry.close_on_exec);
+        let fds = Rc::make_mut(&mut self.fds).get_mut();
+        fds.entries.retain(|_, entry| !entry.close_on_exec);
+        // After execve unshares the descriptor table, prior thread-sharing history
+        // no longer applies to this fresh process image.
+        fds.shared = false;
+        fds.last_mutation_end.clear();
+        fds.last_unannotated_read_end.clear();
+        fds.ambiguous.clear();
+        fds.bulk_mutations.clear();
     }
 }
 
 struct Import<'a> {
     repo: &'a Repository,
+    options: &'a ImportOptions,
+    root_pid: u32,
+    root_exit_code: &'a mut Option<i32>,
     processes: BTreeMap<u32, Process>,
     seen: &'a mut BTreeSet<String>,
+    ghosts: &'a mut BTreeSet<String>,
     saw_checkout: bool,
-}
-fn check_cwd(proc: &Process, observed: &Path) -> Result<()> {
-    let modeled = proc.cwd.borrow();
-    if observed != modeled.as_path() {
-        return Err(format!(
-            "trace cwd {} differs from expected {} (check --repo and --cwd)",
-            observed.display(),
-            modeled.display()
-        ));
-    }
-    Ok(())
 }
 
 impl Import<'_> {
-    fn call(&mut self, pid: u32, body: &str) -> Result<()> {
+    fn record_ghost(&mut self, pid: u32, name: &str, args: &[&str]) {
+        let Some(proc) = self.processes.get(&pid) else {
+            return;
+        };
+        let (fd_arg, raw_path) = match name {
+            "open" | "openat" | "openat2" => {
+                let offset = usize::from(name != "open");
+                let Some(&flags) = args.get(offset + 1) else {
+                    return;
+                };
+                if flags.contains("O_WRONLY")
+                    || flags.contains("O_TMPFILE")
+                    || flags.contains("O_CREAT")
+                {
+                    return;
+                }
+                let fd = if offset == 1 {
+                    match args.first() {
+                        Some(&v) => v,
+                        None => return,
+                    }
+                } else {
+                    "AT_FDCWD"
+                };
+                let Some(&raw) = args.get(offset) else {
+                    return;
+                };
+                (fd, raw)
+            }
+            "stat" | "stat64" | "lstat" | "lstat64" | "access" | "readlink" | "execve"
+            | "statfs" => {
+                let Some(&raw) = args.first() else {
+                    return;
+                };
+                ("AT_FDCWD", raw)
+            }
+            "newfstatat" | "fstatat64" | "faccessat" | "faccessat2" | "statx" | "readlinkat"
+            | "execveat" => {
+                let (Some(&fd), Some(&raw)) = (args.first(), args.get(1)) else {
+                    return;
+                };
+                if raw == "\"\"" {
+                    return;
+                }
+                (fd, raw)
+            }
+            _ => return,
+        };
+        let Ok(decoded) = pathname(raw_path) else {
+            return;
+        };
+        let rel_or_abs = PathBuf::from(decoded);
+        let full = if rel_or_abs.is_absolute() {
+            rel_or_abs
+        } else {
+            let Some(base) = proc.base_for_ghost(fd_arg) else {
+                return;
+            };
+            base.join(rel_or_abs)
+        };
+        if let Some(ghost) = self.repo.resolve_ghost(&full) {
+            self.ghosts.insert(ghost);
+        }
+    }
+
+    fn call(&mut self, pid: u32, begin: usize, end: usize, body: &str) -> Result<()> {
         let proc = self
             .processes
             .get_mut(&pid)
@@ -335,29 +604,56 @@ impl Import<'_> {
             .strip_prefix("+++ exited with ")
             .and_then(|s| s.strip_suffix(" +++"))
         {
-            if code != "0" {
-                return Err(format!("process exited with {code}"));
-            }
+            let exit_code = code
+                .parse::<i32>()
+                .map_err(|_| format!("invalid process exit code {code:?}"))?;
             self.processes.remove(&pid);
+            if pid == self.root_pid {
+                *self.root_exit_code = Some(exit_code);
+                if exit_code != 0 && !self.options.allow_nonzero_root {
+                    return Err(format!("process exited with {code}"));
+                }
+            }
+            return Ok(());
+        }
+        if body.starts_with("+++ killed by ") && body.ends_with(" +++") {
+            self.processes.remove(&pid);
+            if pid == self.root_pid {
+                return Err(format!("root process {body}"));
+            }
             return Ok(());
         }
         if body.starts_with("--- SIG") && body.ends_with(" ---") {
             return Ok(());
         }
+        if proc.dying {
+            return Err("unexpected syscall after interrupted process termination".into());
+        }
         let (name, rest) = body
             .split_once('(')
             .ok_or("invalid syscall or process termination")?;
         let (args, ret) = arguments_and_result(rest)?;
-        if let Some(fd) = args.first().filter(|fd| fd.starts_with("AT_FDCWD<")) {
-            let observed = proc.base(fd)?;
-            check_cwd(proc, &observed)?;
+        if let Some(fd) = args.first().filter(|fd| fd.starts_with("AT_FDCWD<"))
+            && let Some(observed) = annotated_path(fd)?
+        {
+            proc.cwd.borrow().check_observed(&observed, begin)?;
             self.saw_checkout |= observed.starts_with(self.repo.root());
         }
         if failed_result(ret)? {
+            if self.options.capture_ghosts && is_enoent(ret) {
+                self.record_ghost(pid, name, &args);
+            }
             return Ok(());
         }
-        if matches!(name, "exit" | "exit_group") && ret == "?" {
-            return Ok(());
+        if ret == "?" {
+            if matches!(name, "exit" | "exit_group") {
+                return Ok(());
+            }
+            if pid != self.root_pid {
+                proc.dying = true;
+                return Ok(());
+            }
+            return Err(format!("interrupted syscall {name} without return value"));
         }
         // A returned descriptor can carry a -y path, or fcntl can print
         // decoded flags in parentheses after the numeric result.
@@ -386,7 +682,7 @@ impl Import<'_> {
                 self.saw_checkout |= name.starts_with(self.repo.root());
                 return Ok(name);
             }
-            let base = proc.base(fd)?;
+            let base = proc.base(fd, begin, end)?;
             // The supplied starting cwd alone cannot identify the capture.
             if fd.contains('<') {
                 self.saw_checkout |= base.starts_with(self.repo.root());
@@ -413,15 +709,30 @@ impl Import<'_> {
                 }
                 let child = Process {
                     cwd: if arglist.contains("CLONE_FS") {
+                        proc.cwd.borrow_mut().shared = true;
                         Rc::clone(&proc.cwd)
                     } else {
-                        Rc::new(proc.cwd.as_ref().clone())
+                        let mut cloned = proc.cwd.borrow().clone();
+                        cloned.shared = false;
+                        cloned.last_mutation_end = None;
+                        cloned.last_unannotated_read_end = None;
+                        cloned.prior_paths.clear();
+                        cloned.ambiguous = false;
+                        Rc::new(RefCell::new(cloned))
                     },
                     fds: if arglist.contains("CLONE_FILES") {
+                        proc.fds.borrow_mut().shared = true;
                         Rc::clone(&proc.fds)
                     } else {
-                        Rc::new(proc.fds.as_ref().clone())
+                        let mut cloned = proc.fds.borrow().clone();
+                        cloned.shared = false;
+                        cloned.last_mutation_end.clear();
+                        cloned.last_unannotated_read_end.clear();
+                        cloned.ambiguous.clear();
+                        cloned.bulk_mutations.clear();
+                        Rc::new(RefCell::new(cloned))
                     },
+                    dying: false,
                 };
                 let child_pid = u32::try_from(result).map_err(|_| "invalid child PID")?;
                 if child_pid == 0 || self.processes.insert(child_pid, child).is_some() {
@@ -430,11 +741,18 @@ impl Import<'_> {
             }
             "chdir" | "fchdir" => {
                 let p = if name == "chdir" {
-                    input_path(at, arg(0)?)?
+                    let raw = PathBuf::from(pathname(arg(0)?)?);
+                    if raw.is_absolute() {
+                        self.saw_checkout |= raw.starts_with(self.repo.root());
+                        raw
+                    } else {
+                        proc.cwd.borrow().read_for_chdir(begin)?.join(raw)
+                    }
                 } else {
-                    proc.base(arg(0)?)?
+                    proc.base(arg(0)?, begin, end)?
                 };
-                *proc.cwd.borrow_mut() = self.repo.resolve(&p, true, self.seen)?;
+                let resolved = self.repo.resolve(&p, true, self.seen)?;
+                proc.cwd.borrow_mut().mutate(resolved, begin, end)?;
             }
             "open" | "openat" | "openat2" => {
                 let offset = usize::from(name != "open");
@@ -446,7 +764,9 @@ impl Import<'_> {
                     return Err("unsupported openat2 resolution".into());
                 }
                 if flags.contains("O_WRONLY") || flags.contains("O_TMPFILE") {
-                    proc.fds.borrow_mut().remove(&result);
+                    let mut fds = proc.fds.borrow_mut();
+                    fds.note_mutation(result, begin, end, true)?;
+                    fds.entries.remove(&result);
                 } else {
                     if !["O_RDONLY", "O_RDWR", "O_PATH"]
                         .iter()
@@ -458,10 +778,23 @@ impl Import<'_> {
                         self.repo
                             .resolve(&path, !flags.contains("O_NOFOLLOW"), self.seen)?;
                     if let Some(raw) = annotation.filter(|p| p.starts_with('/')) {
-                        let observed = PathBuf::from(decode_path(raw)?);
+                        let decoded = decode_path(raw)?;
+                        let observed = PathBuf::from(&decoded);
+                        let deleted_untracked = decoded
+                            .strip_suffix(" (deleted)")
+                            .map(PathBuf::from)
+                            .is_some_and(|stripped| {
+                                stripped == physical
+                                    && stripped
+                                        .strip_prefix(self.repo.root())
+                                        .ok()
+                                        .and_then(Path::to_str)
+                                        .is_none_or(|rel| !self.repo.is_tracked(rel))
+                            });
                         self.saw_checkout |= observed.starts_with(self.repo.root());
-                        if (physical.starts_with(self.repo.root())
-                            || observed.starts_with(self.repo.root()))
+                        if !deleted_untracked
+                            && (physical.starts_with(self.repo.root())
+                                || observed.starts_with(self.repo.root()))
                             && observed != physical
                         {
                             return Err(format!(
@@ -471,7 +804,9 @@ impl Import<'_> {
                             ));
                         }
                     }
-                    proc.fds.borrow_mut().insert(
+                    let mut fds = proc.fds.borrow_mut();
+                    fds.note_mutation(result, begin, end, true)?;
+                    fds.entries.insert(
                         result,
                         Descriptor {
                             path: physical,
@@ -520,7 +855,10 @@ impl Import<'_> {
                 }
             }
             "close" => {
-                proc.fds.borrow_mut().remove(&descriptor_number(arg(0)?)?);
+                let fd_num = descriptor_number(arg(0)?)?;
+                let mut fds = proc.fds.borrow_mut();
+                fds.note_mutation(fd_num, begin, end, true)?;
+                fds.entries.remove(&fd_num);
             }
             "close_range" => {
                 let lo = arg(0)?
@@ -532,10 +870,17 @@ impl Import<'_> {
                 };
                 let flags = arg(2)?;
                 if flags.contains("CLOSE_RANGE_UNSHARE") {
-                    Rc::make_mut(&mut proc.fds);
+                    let fds = Rc::make_mut(&mut proc.fds).get_mut();
+                    fds.shared = false;
+                    fds.last_mutation_end.clear();
+                    fds.last_unannotated_read_end.clear();
+                    fds.ambiguous.clear();
+                    fds.bulk_mutations.clear();
                 }
-                proc.fds.borrow_mut().retain(|fd, entry| {
-                    if !(lo..=hi).contains(&(*fd as u32)) {
+                let mut fds = proc.fds.borrow_mut();
+                fds.note_bulk_close(lo, hi, begin, end)?;
+                fds.entries.retain(|fd, entry| {
+                    if *fd < 0 || !(lo..=hi).contains(&(*fd as u32)) {
                         return true;
                     }
                     entry.close_on_exec = flags.contains("CLOSE_RANGE_CLOEXEC");
@@ -550,12 +895,16 @@ impl Import<'_> {
                     name
                 };
                 if operation == "F_SETFD" {
-                    if let Some(entry) = proc.fds.borrow_mut().get_mut(&descriptor_number(fd)?) {
-                        entry.close_on_exec = match arg(2)? {
-                            "FD_CLOEXEC" | "0x1" | "1" => true,
-                            "0" => false,
-                            _ => return Err("unknown descriptor flags".into()),
-                        };
+                    let fd_num = descriptor_number(fd)?;
+                    let cloexec = match arg(2)? {
+                        "FD_CLOEXEC" | "0x1" | "1" => true,
+                        "0" => false,
+                        _ => return Err("unknown descriptor flags".into()),
+                    };
+                    let mut fds = proc.fds.borrow_mut();
+                    fds.note_mutation(fd_num, begin, end, false)?;
+                    if let Some(entry) = fds.entries.get_mut(&fd_num) {
+                        entry.close_on_exec = cloexec;
                     }
                 } else if matches!(
                     operation,
@@ -564,13 +913,14 @@ impl Import<'_> {
                     if operation == "dup2" && descriptor_number(fd)? == result {
                         return Ok(());
                     }
-                    let base = proc.base(fd).ok();
+                    let base = proc.base(fd, begin, end).ok();
                     let cloexec = operation == "F_DUPFD_CLOEXEC"
                         || (operation == "dup3" && arg(2)? == "O_CLOEXEC");
                     let mut fds = proc.fds.borrow_mut();
-                    fds.remove(&result);
+                    fds.note_mutation(result, begin, end, true)?;
+                    fds.entries.remove(&result);
                     if let Some(path) = base {
-                        fds.insert(
+                        fds.entries.insert(
                             result,
                             Descriptor {
                                 path,
@@ -582,7 +932,7 @@ impl Import<'_> {
             }
             "getcwd" => {
                 let observed = PathBuf::from(pathname(arg(0)?)?);
-                check_cwd(proc, &observed)?;
+                proc.cwd.borrow().check_observed(&observed, begin)?;
                 self.saw_checkout |= observed.starts_with(self.repo.root());
             }
             "wait4" | "waitid" => (),
@@ -593,32 +943,49 @@ impl Import<'_> {
 }
 
 pub fn import(repo: &Repository, cwd: &Path, input: &str) -> Capture {
+    import_with_options(repo, cwd, input, &ImportOptions::default())
+}
+
+pub fn import_with_options(
+    repo: &Repository,
+    cwd: &Path,
+    input: &str,
+    options: &ImportOptions,
+) -> Capture {
     let mut paths = BTreeSet::new();
+    let mut ghost_paths = BTreeSet::new();
+    let mut root_exit_code = None;
     let parsed = (|| {
         let events = events(input)?;
-        let (_, pid, first) = events.first().ok_or("empty trace")?;
-        if !first.starts_with("execve(") && !first.starts_with("execveat(") {
+        let first = events.first().ok_or("empty trace")?;
+        if !first.body.starts_with("execve(") && !first.body.starts_with("execveat(") {
             return Err("trace must start at exec".into());
         }
+        let root_pid = first.pid;
         let cwd = repo
             .root()
             .join(cwd)
             .canonicalize()
             .map_err(|e| format!("initial cwd: {e}"))?;
         let root = Process {
-            cwd: Rc::new(RefCell::new(cwd)),
+            cwd: Rc::new(RefCell::new(CwdState::new(cwd))),
             fds: Rc::default(),
+            dying: false,
         };
         let mut state = Import {
             repo,
-            processes: BTreeMap::from([(*pid, root)]),
+            options,
+            root_pid,
+            root_exit_code: &mut root_exit_code,
+            processes: BTreeMap::from([(root_pid, root)]),
             seen: &mut paths,
+            ghosts: &mut ghost_paths,
             saw_checkout: false,
         };
-        for (line, pid, body) in events {
+        for event in events {
             state
-                .call(pid, &body)
-                .map_err(|e| format!("line {} (PID {pid}): {e}", line + 1))?;
+                .call(event.pid, event.begin, event.end, &event.body)
+                .map_err(|e| format!("line {} (PID {}): {e}", event.end + 1, event.pid))?;
         }
         if !state.processes.is_empty() {
             return Err("trace ended before every PID exited".into());
@@ -630,6 +997,8 @@ pub fn import(repo: &Repository, cwd: &Path, input: &str) -> Capture {
     })();
     Capture {
         paths,
+        ghost_paths,
+        root_exit_code,
         error: parsed.err(),
     }
 }
@@ -641,18 +1010,26 @@ mod tests {
     #[test]
     fn glibc_clone3_shares_parent_state() {
         let repo = Repository::new(Path::new("."), []).unwrap();
+        let options = ImportOptions::default();
         let mut paths = BTreeSet::new();
+        let mut ghosts = BTreeSet::new();
+        let mut root_exit_code = None;
         let parent = Process {
-            cwd: Rc::new(RefCell::new(repo.root().to_owned())),
+            cwd: Rc::new(RefCell::new(CwdState::new(repo.root().to_owned()))),
             fds: Rc::default(),
+            dying: false,
         };
         let mut state = Import {
             repo: &repo,
+            options: &options,
+            root_pid: 7,
+            root_exit_code: &mut root_exit_code,
             seen: &mut paths,
+            ghosts: &mut ghosts,
             processes: BTreeMap::from([(7, parent)]),
             saw_checkout: false,
         };
-        state.call(7, "clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, child_tid=0x1000, parent_tid=0x2000, exit_signal=0, stack=0x3000, stack_size=0x1000, tls=0x4000} => {parent_tid=[8]}, 88) = 8").unwrap();
+        state.call(7, 0, 0, "clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, child_tid=0x1000, parent_tid=0x2000, exit_signal=0, stack=0x3000, stack_size=0x1000, tls=0x4000} => {parent_tid=[8]}, 88) = 8").unwrap();
         let parent = &state.processes[&7];
         let child = &state.processes[&8];
         assert!(Rc::ptr_eq(&parent.cwd, &child.cwd));
@@ -661,12 +1038,146 @@ mod tests {
 
     #[test]
     fn overlapping_shared_cwd_change_is_ambiguous() {
-        let stream = r#"7 clone3({flags=CLONE_FS|CLONE_FILES} => {parent_tid=[8]}, 88) = 8
+        let tmp = std::env::temp_dir().join(format!("skiptrace-ambig-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("other")).unwrap();
+        std::fs::write(tmp.join("fixture"), "ok").unwrap();
+        std::fs::write(tmp.join("other/fixture"), "ok").unwrap();
+        let repo = Repository::new(&tmp, ["fixture".into(), "other/fixture".into()]).unwrap();
+        let stream = r#"7 execve("/bin/sh", ["sh"], 0x0) = 0
+7 clone3({flags=CLONE_FS|CLONE_FILES} => {parent_tid=[8]}, 88) = 8
 7 open("fixture", O_RDONLY <unfinished ...>
 8 chdir("other") = 0
 7 <... open resumed>) = 3
+8 +++ exited with 0 +++
+7 +++ exited with 0 +++
 "#;
-        assert!(events(stream).unwrap_err().contains("ambiguous"));
+        let cap = import(&repo, Path::new("."), stream);
+        std::fs::remove_dir_all(&tmp).ok();
+        assert!(
+            cap.error
+                .as_deref()
+                .is_some_and(|err| err.contains("ambiguous")),
+            "{:?}",
+            cap.error
+        );
+    }
+
+    #[test]
+    fn overlapping_annotated_shared_openat_succeeds() {
+        let tmp = std::env::temp_dir().join(format!("skiptrace-annot-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("other")).unwrap();
+        std::fs::write(tmp.join("fixture"), "ok").unwrap();
+        let repo = Repository::new(&tmp, ["fixture".into()]).unwrap();
+        let root = repo.root().display();
+        let stream = format!(
+            r#"7 execve("/bin/sh", ["sh"], 0x0) = 0
+7 clone3({{flags=CLONE_FS|CLONE_FILES}} => {{parent_tid=[8]}}, 88) = 8
+7 openat(AT_FDCWD<{root}>, "fixture", O_RDONLY <unfinished ...>
+8 chdir("other") = 0
+7 <... openat resumed>) = 3<{root}/fixture>
+8 +++ exited with 0 +++
+7 +++ exited with 0 +++
+"#
+        );
+        let cap = import(&repo, Path::new("."), &stream);
+        std::fs::remove_dir_all(&tmp).ok();
+        assert_eq!(cap.error, None);
+        assert!(cap.paths.contains("fixture"));
+    }
+
+    #[test]
+    fn child_nonzero_and_signal_kill_do_not_poison_root_trace() {
+        let tmp = std::env::temp_dir().join(format!("skiptrace-child-exit-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("Cargo.toml"), "[package]\n").unwrap();
+        let repo = Repository::new(&tmp, ["Cargo.toml".into()]).unwrap();
+        let root = repo.root().display();
+        let stream = format!(
+            r#"100 execve("/bin/sh", ["sh"], 0x0) = 0
+100 fork() = 101
+101 openat(AT_FDCWD<{root}>, "Cargo.toml", O_RDONLY) = 3<{root}/Cargo.toml>
+101 +++ exited with 1 +++
+100 fork() = 102
+102 wait4(-1 <unfinished ...>
+102 +++ killed by SIGKILL +++
+100 fork() = 103
+103 newfstatat(AT_FDCWD<{root}>, "/usr/bin/sleep", 0x1, 0) = ?
+103 +++ killed by SIGKILL +++
+100 +++ exited with 0 +++
+"#
+        );
+        let cap = import(&repo, Path::new("."), &stream);
+        std::fs::remove_dir_all(&tmp).ok();
+        assert_eq!(cap.error, None);
+        assert_eq!(cap.root_exit_code, Some(0));
+        assert!(cap.paths.contains("Cargo.toml"));
+    }
+
+    #[test]
+    fn root_nonzero_requires_opt_in_flag() {
+        let tmp = std::env::temp_dir().join(format!("skiptrace-root-exit-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("Cargo.toml"), "[package]\n").unwrap();
+        let repo = Repository::new(&tmp, ["Cargo.toml".into()]).unwrap();
+        let root = repo.root().display();
+        let stream = format!(
+            r#"100 execve("/bin/sh", ["sh"], 0x0) = 0
+100 openat(AT_FDCWD<{root}>, "Cargo.toml", O_RDONLY) = 3<{root}/Cargo.toml>
+100 +++ exited with 1 +++
+"#
+        );
+        let denied = import(&repo, Path::new("."), &stream);
+        assert!(denied.error.is_some());
+        assert_eq!(denied.root_exit_code, Some(1));
+
+        let allowed = import_with_options(
+            &repo,
+            Path::new("."),
+            &stream,
+            &ImportOptions {
+                allow_nonzero_root: true,
+                capture_ghosts: false,
+            },
+        );
+        std::fs::remove_dir_all(&tmp).ok();
+        assert_eq!(allowed.error, None);
+        assert_eq!(allowed.root_exit_code, Some(1));
+        assert!(allowed.paths.contains("Cargo.toml"));
+    }
+
+    #[test]
+    fn ghost_capture_records_repo_enoent_and_ignores_git_and_writes() {
+        let tmp = std::env::temp_dir().join(format!("skiptrace-ghosts-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("Cargo.toml"), "[package]\n").unwrap();
+        let repo = Repository::new(&tmp, ["Cargo.toml".into()]).unwrap();
+        let root = repo.root().display();
+        let stream = format!(
+            r#"100 execve("/bin/sh", ["sh"], 0x0) = 0
+100 openat(AT_FDCWD<{root}>, "Cargo.toml", O_RDONLY) = 3<{root}/Cargo.toml>
+100 openat(AT_FDCWD<{root}>, ".cargo/config.toml", O_RDONLY) = -1 ENOENT (No such file or directory)
+100 statx(AT_FDCWD<{root}>, "build.rs", AT_STATX_SYNC_AS_STAT, STATX_ALL, 0x1) = -1 ENOENT (No such file or directory)
+100 openat(AT_FDCWD<{root}>, ".git/shallow", O_RDONLY) = -1 ENOENT (No such file or directory)
+100 openat(AT_FDCWD<{root}>, "out.log", O_WRONLY|O_CREAT, 0644) = -1 ENOENT (No such file or directory)
+100 openat(AT_FDCWD<{root}>, "/etc/nonexistent", O_RDONLY) = -1 ENOENT (No such file or directory)
+100 +++ exited with 0 +++
+"#
+        );
+        let cap = import_with_options(
+            &repo,
+            Path::new("."),
+            &stream,
+            &ImportOptions {
+                allow_nonzero_root: false,
+                capture_ghosts: true,
+            },
+        );
+        std::fs::remove_dir_all(&tmp).ok();
+        assert_eq!(cap.error, None);
+        assert_eq!(
+            cap.ghost_paths.into_iter().collect::<Vec<_>>(),
+            vec![".cargo/config.toml", "build.rs"]
+        );
     }
 
     #[test]
