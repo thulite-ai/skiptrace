@@ -39,6 +39,10 @@ $ echo $?
 
 A counterexample identifies a filter to investigate. A clean audit only describes the inputs witnessed at that revision with that feature set. **Observations never authorize skipping a job.**
 
+**Prebuilt binaries** for Linux (x86-64, arm64) ship with each tagged release.
+Run `cargo binstall skiptrace`, or download the archive and `SHA256SUMS` from the
+release page and check it with `sha256sum -c SHA256SUMS --ignore-missing`.
+
 ## Portable quick demo (no `strace` required)
 
 Build with `cargo build --locked --offline` and audit the checked-in fixture under `examples/quick-demo/` on any platform:

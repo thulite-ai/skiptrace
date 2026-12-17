@@ -11,3 +11,8 @@ readme = "README.md"
 keywords = ["ci", "github-actions", "path-filter", "audit", "devops"]
 categories = ["command-line-utilities", "development-tools"]
 exclude = [".github/**", "scripts/**"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
