@@ -2150,19 +2150,30 @@ fn audit_html_renders_vein_matrix_escapes_paths_and_suppresses_incomplete_sugges
     );
     let html = fs::read_to_string(f.0.join("audit.html")).unwrap();
     for needle in [
-        "--bg:#000000;",
+        "--ink-0:#000000;",
+        "data:font/woff2;base64,",
+        "Space Grotesk",
+        "JetBrains Mono",
+        "font-src data:",
         r#"<svg class="sky""#,
+        r#"<svg class="grain""#,
         r#"viewBox="0 0 544 142""#,
         "#ff2e88",
         "SKIPTRACE",
-        "READ BUT NOT SELECTED",
+        "read but not selected",
         "GHOST",
         "Cargo.toml",
         "assets/&lt;script&gt;alert(1)&lt;/script&gt;.font",
+        "<pre>build:\n  - &#39;Cargo.toml&#39;",
     ] {
         assert!(html.contains(needle), "missing {needle}");
     }
-    assert!(!html.contains("<script") && !html.contains("://") && !html.contains("src="));
+    assert!(
+        !html.contains("<script")
+            && !html.contains("://")
+            && !html.contains("src=")
+            && !html.contains("\\u000a")
+    );
     assert_eq!(
         json_eval(&f.0.join("ev.json"), "[s['role'] for s in d['subjects']]"),
         "['html_report', 'manifest', 'observations', 'rules']"
@@ -2299,9 +2310,11 @@ fn live_skiptrace_run_real_cargo_check_on_rust_paths_example() {
     assert!(!run_out.contains("probed .cargo (ENOENT)"), "{run_out}");
 
     let html = fs::read_to_string(&audit_html).unwrap();
-    assert!(html.contains("READ BUT NOT SELECTED"));
+    assert!(html.contains("read but not selected"));
     assert!(html.contains("assets/banner.txt"));
     assert!(html.contains("GHOST"));
+    assert!(html.contains("data:font/woff2;base64,"));
     assert!(html.contains(r#"viewBox="0 0 544 142""#));
-    assert!(!html.contains("<script") && !html.contains("://"));
+    assert!(html.contains("<pre>check:\n  - &#39;Cargo.lock&#39;\n  - &#39;Cargo.toml&#39;"));
+    assert!(!html.contains("<script") && !html.contains("://") && !html.contains("\\u000a"));
 }
