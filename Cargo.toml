@@ -10,7 +10,7 @@ repository = "https://github.com/thulite-ai/skiptrace"
 readme = "README.md"
 keywords = ["ci", "github-actions", "path-filter", "audit", "devops"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = [".github/**", "scripts/**"]
+exclude = [".github/**", "scripts/**", "docs/assets/**"]
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"

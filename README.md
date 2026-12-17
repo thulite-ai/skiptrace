@@ -1,8 +1,12 @@
-# skiptrace
+<h1 align="center"><img src="docs/assets/readme-hero-skiptrace-1600x500.png" alt="skiptrace: trace what builds actually read" width="800"></h1>
 
 Find CI path filters that miss files a job actually reads—and missing files (`ENOENT`) a job probes that a PR could create without triggering CI.
 
+![skiptrace run catching missed Cargo.toml, Cargo.lock, and assets/banner.txt reads plus ENOENT ghost probes](docs/assets/terminal-skiptrace.png)
+
 Run a real build command once under `skiptrace run` with `--explain --suggest --ghosts --html`. On the checked-in `examples/rust-paths/` crate, the `check` job watches only `src/**`, so `cargo check` misses `Cargo.toml`, `Cargo.lock`, and `assets/banner.txt` (embedded via `include_str!`) and exposes uncovered `ENOENT` probes like `.cargo/config.toml` and `build.rs`:
+
+![skiptrace offline HTML path-filter audit report](docs/assets/skiptrace-audit.png)
 
 ```console
 $ skiptrace run --repo examples/rust-paths \
