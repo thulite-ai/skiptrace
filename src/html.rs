@@ -142,10 +142,10 @@ main{position:relative;z-index:1;max-width:74rem;margin:0 auto;padding:2rem 1.25
 h1{font-size:clamp(1.9rem,3.6vw,2.6rem);font-weight:500;letter-spacing:-.03em;margin:0 0 1.25rem;line-height:1.12}
 .dot{color:var(--thulite);font-size:.86em}
 h2{font-size:.82rem;font-family:var(--font-mono);font-weight:600;letter-spacing:.14em;text-transform:uppercase;color:var(--hornblende);margin:2.25rem 0 .75rem}
-.verdict{background:var(--surface);border:1px solid var(--line-strong);border-left:3px solid var(--hornblende);border-radius:10px;padding:1.15rem 1.35rem;margin-bottom:1.25rem;backdrop-filter:blur(10px)}
-.verdict.ok{border-left-color:var(--ok)}
-.verdict.miss{border-left-color:var(--miss);background:linear-gradient(90deg,var(--miss-bg),var(--surface) 45%)}
-.verdict.warn{border-left-color:var(--warn);background:linear-gradient(90deg,var(--warn-bg),var(--surface) 45%)}
+.verdict{background:var(--surface);border:1px solid var(--line-strong);border-radius:10px;padding:1.15rem 1.35rem;margin-bottom:1.25rem;backdrop-filter:blur(10px)}
+.verdict.ok{border-color:rgba(111,209,156,0.30)}
+.verdict.miss{border-color:rgba(239,116,103,0.34)}
+.verdict.warn{border-color:rgba(226,189,109,0.34)}
 .kicker{font:600 11px/1.4 var(--font-mono);letter-spacing:.16em;text-transform:uppercase;margin-bottom:.25rem}
 .verdict.ok .kicker{color:var(--ok)}
 .verdict.miss .kicker{color:var(--miss)}
