@@ -623,9 +623,9 @@ pub(crate) fn render_audit(report: &Report, repo: &Repository, rules: Option<&Ru
         } else if !s.additions.is_empty() {
             let mut yaml = String::new();
             for (job, pats) in &s.additions {
-                writeln!(yaml, "{job}:").unwrap();
+                writeln!(yaml, "{}:", escape_html(job)).unwrap();
                 for pat in pats {
-                    writeln!(yaml, "  - '{pat}'").unwrap();
+                    writeln!(yaml, "  - '{}'", escape_html(pat)).unwrap();
                 }
             }
             let ghost_note = if s.ghosts_checked {
@@ -641,23 +641,23 @@ pub(crate) fn render_audit(report: &Report, repo: &Repository, rules: Option<&Ru
                 escape_html(&ghost_note),
                 s.additional_tracked_paths,
                 s.collateral_tracked_paths,
-                escape_html(yaml.trim_end())
+                yaml.trim_end()
             )
             .unwrap();
         }
         if s.ghosts_checked && !s.ghost_additions.is_empty() {
             let mut yaml = String::new();
             for (job, pats) in &s.ghost_additions {
-                writeln!(yaml, "{job}:").unwrap();
+                writeln!(yaml, "{}:", escape_html(job)).unwrap();
                 for pat in pats {
-                    writeln!(yaml, "  - '{pat}'").unwrap();
+                    writeln!(yaml, "  - '{}'", escape_html(pat)).unwrap();
                 }
             }
             writeln!(
                 out,
                 "<div class=\"panel\"><div class=\"panel-head\">Optional ghost rules ({} uncovered ENOENT probe(s))</div><pre>{}</pre></div>",
                 s.uncovered_ghosts_after,
-                escape_html(yaml.trim_end())
+                yaml.trim_end()
             )
             .unwrap();
         }
