@@ -388,8 +388,7 @@ fn detect_strace_version() -> Result<String> {
 }
 
 fn default_revision(repo_root: &Path) -> String {
-    Command::new("git")
-        .current_dir(repo_root)
+    Repository::hardened_git_command(repo_root)
         .args(["rev-parse", "HEAD"])
         .output()
         .ok()

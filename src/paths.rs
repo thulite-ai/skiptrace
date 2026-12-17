@@ -1,10 +1,28 @@
 use crate::Result;
 use std::{
     collections::BTreeSet,
-    fs,
+    env, fs,
     path::{Component, Path, PathBuf},
     process::Command,
 };
+
+/// Settings forced on every `git` invocation so untrusted repository config
+/// (such as `core.fsmonitor` or `core.hooksPath`) cannot execute programs.
+const HARDENED_GIT_CONFIG: [&str; 13] = [
+    "core.fsmonitor=false",
+    "core.hooksPath=/dev/null",
+    "diff.external=",
+    "core.pager=cat",
+    "credential.helper=",
+    "core.sshCommand=false",
+    "protocol.allow=never",
+    "protocol.ext.allow=never",
+    "safe.directory=*",
+    "core.untrackedCache=false",
+    "core.checkStat=default",
+    "core.trustctime=true",
+    "core.ignoreStat=false",
+];
 
 /// A manifest from the same checkout and revision as the capture.
 pub struct Repository {
@@ -36,10 +54,34 @@ impl Repository {
         })
     }
 
+    /// Builds a read-only `git` command hardened against untrusted repository
+    /// configuration (such as `core.fsmonitor` or `core.hooksPath`).
+    pub fn hardened_git_command(root: &Path) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(root);
+        for (key, _) in env::vars_os() {
+            if let Some(name) = key.to_str()
+                && name.starts_with("GIT_")
+                && name != "GIT_EXEC_PATH"
+            {
+                cmd.env_remove(&key);
+            }
+        }
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        for cfg in HARDENED_GIT_CONFIG {
+            cmd.arg("-c").arg(cfg);
+        }
+        cmd.arg("--no-replace-objects");
+        cmd
+    }
+
     pub fn git(root: &Path) -> Result<Self> {
         let run = |args: &[&str]| -> Result<Vec<u8>> {
-            let out = Command::new("git")
-                .current_dir(root)
+            let out = Self::hardened_git_command(root)
                 .args(args)
                 .output()
                 .map_err(|e| e.to_string())?;

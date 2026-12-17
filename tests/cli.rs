@@ -1947,3 +1947,58 @@ fn blind_spots_report_json_html_and_evidence() {
     check(run("blind-spots", &["--format", "xml"]), 2);
     check(run("blind-spots", &["--strict"]), 2);
 }
+
+#[cfg(unix)]
+#[test]
+fn git_inspection_blocks_core_fsmonitor_trap() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let repo = f.0.join("trapped");
+    fs::create_dir(&repo).unwrap();
+    let status = Command::new("git")
+        .current_dir(&repo)
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::write(repo.join("app.rs"), "fn main() {}\n").unwrap();
+    let status = Command::new("git")
+        .current_dir(&repo)
+        .args(["add", "app.rs"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let marker = f.0.join("fsmonitor-pwned");
+    let trap = f.0.join("evil-fsmonitor.sh");
+    fs::write(
+        &trap,
+        format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&trap).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&trap, perms).unwrap();
+
+    let status = Command::new("git")
+        .current_dir(&repo)
+        .args(["config", "core.fsmonitor", trap.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    f.write("rules", "build:\n  - '**/*.rs'\n");
+    let out = Command::new(BIN)
+        .current_dir(&f.0)
+        .args(["blind-spots", "--repo"])
+        .arg(&repo)
+        .args(["--rules", "rules", "--evidence", "ev.json"])
+        .output()
+        .unwrap();
+    check(out, 0);
+    assert!(
+        !marker.exists(),
+        "core.fsmonitor trap executed during skiptrace blind-spots"
+    );
+}
