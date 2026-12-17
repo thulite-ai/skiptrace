@@ -1,0 +1,13 @@
+.github/workflows/ci.yml
+.gitignore
+Cargo.lock
+Cargo.toml
+README.md
+assets/banner.txt
+assets/defaults.cfg
+docs/architecture.md
+docs/quickstart.md
+filters.yml
+src/lib.rs
+src/util.rs
+tests/smoke.rs

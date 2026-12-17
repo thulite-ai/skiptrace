@@ -1,6 +1,6 @@
 //! Machine-readable evidence (`thulite-evidence-v1`) and SARIF 2.1.0 emitters.
 
-use crate::{BlindSpots, GhostWitness, Report, Witness, json, sha256};
+use crate::{BlindSpots, GhostWitness, Report, Witness, ghost_subject_kind, json, sha256};
 
 /// One input or output bound to a receipt by digest.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -279,7 +279,7 @@ pub fn to_sarif(report: &Report) -> String {
     let mut results = Vec::new();
     for w in &report.misses {
         let mut msg = format!(
-            "job {} opened {}, but changing {} does not select {} (revision {}, features {})",
+            "MISS: job {} opened {}, but changing {} does not select {} (revision {}, features {})",
             w.job_id,
             w.path,
             w.path,
@@ -311,8 +311,11 @@ pub fn to_sarif(report: &Report) -> String {
             "warning"
         };
         let mut msg = format!(
-            "GHOST MISS: job {} probed {} (ENOENT); creating this file would NOT trigger job {}",
-            g.job_id, g.path, g.job_id
+            "GHOST MISS: job {} probed {} (ENOENT); creating this {} would NOT trigger job {}",
+            g.job_id,
+            g.path,
+            ghost_subject_kind(&g.path),
+            g.job_id
         );
         if let Some(reason) = &g.reason {
             msg.push_str(&format!("; {}", reason.summary(&g.job_id)));

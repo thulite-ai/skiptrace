@@ -4,10 +4,12 @@
 mod blind;
 mod dorny;
 pub mod evidence;
+mod html;
 mod json;
 mod paths;
 mod selector;
 mod sha256;
+mod suggest;
 pub mod trace;
 mod workflow;
 
@@ -16,6 +18,7 @@ pub use dorny::{PredicateQuantifier, extract_dorny_filters};
 pub use json::{observation_lines, observations};
 pub use paths::Repository;
 pub use selector::{External, GlobDialect, MatchReason, Rules, Selector};
+pub use suggest::{RefusedSuggestion, Suggestion};
 pub use workflow::{WorkflowEvent, extract_github_workflow};
 
 use std::{
@@ -262,25 +265,6 @@ pub struct DiffSummary {
     pub newly_covered: Vec<Witness>,
 }
 
-/// A missed path that could not be faithfully expressed as a literal rule.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RefusedSuggestion {
-    pub job_id: String,
-    pub path: String,
-    pub reason: String,
-}
-
-/// Replay-verified literal rule additions for witnessed selector misses.
-#[derive(Debug, Clone)]
-pub struct Suggestion {
-    pub additions: BTreeMap<String, Vec<String>>,
-    pub before_misses: usize,
-    pub after_misses: usize,
-    pub additional_tracked_paths: usize,
-    pub collateral_tracked_paths: usize,
-    pub refused: Vec<RefusedSuggestion>,
-}
-
 #[derive(Default, Debug)]
 pub struct Report {
     pub checked_paths: usize,
@@ -294,6 +278,8 @@ pub struct Report {
     pub explain: bool,
     pub diff: Option<DiffSummary>,
     pub suggestion: Option<Suggestion>,
+    /// Reason `--suggest` was suppressed (e.g. incomplete trace or exit-2 error).
+    pub suggestion_suppressed: Option<String>,
     pub unknown_traces: usize,
     pub errors: Vec<String>,
     pub absent: Vec<Absent>,
@@ -305,6 +291,11 @@ pub struct Report {
     pub strict: bool,
     /// Repo-wide filter coverage, when requested. It never changes the exit code.
     pub blind_spots: Option<BlindSpots>,
+    pub(crate) observed_by_job: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) covered_by_job: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) ghosts_by_job: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) covered_ghosts_by_job: BTreeMap<String, BTreeSet<String>>,
+    suggest_requested: bool,
     observation_checked: Vec<BTreeSet<String>>,
 }
 
@@ -315,6 +306,19 @@ pub(crate) fn format_path_display(path: &str) -> String {
         path.to_owned()
     }
 }
+
+/// Distinguish file-like ghost paths (with an extension such as `.toml` or `.rs`)
+/// from directory/extensionless probes (such as `benches`, `src/bin`, `.cargo`).
+pub(crate) fn ghost_subject_kind(path: &str) -> &'static str {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    if base.len() > 1 && base[1..].contains('.') {
+        "file"
+    } else {
+        "directory/path"
+    }
+}
+
+const SUPPRESS_REASON: &str = "incomplete trace or audit error (exit 2): rule suggestions suppressed because partial observations cannot prove 0 misses";
 
 impl Report {
     pub fn exit_code(&self) -> u8 {
@@ -406,31 +410,49 @@ impl Report {
             ));
         }
         if let Some(s) = &self.suggestion {
-            let additions = s
-                .additions
-                .iter()
-                .map(|(job, pats)| format!("{}:{}", json::quote(job), json::array(pats)))
-                .collect::<Vec<_>>()
-                .join(",");
-            let refused = s
-                .refused
-                .iter()
-                .map(|r| {
-                    format!(
-                        "{{\"job_id\":{},\"path\":{},\"reason\":{}}}",
-                        json::quote(&r.job_id),
-                        json::quote(&r.path),
-                        json::quote(&r.reason)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(",");
+            let fmt_map = |m: &BTreeMap<String, Vec<String>>| {
+                m.iter()
+                    .map(|(job, pats)| format!("{}:{}", json::quote(job), json::array(pats)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let fmt_refused = |items: &[RefusedSuggestion]| {
+                items
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{{\"job_id\":{},\"path\":{},\"reason\":{}}}",
+                            json::quote(&r.job_id),
+                            json::quote(&r.path),
+                            json::quote(&r.reason)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let additions = fmt_map(&s.additions);
+            let refused = fmt_refused(&s.refused);
+            let ghost_fields = if s.ghosts_checked {
+                format!(
+                    ",\"ghosts_still_uncovered\":{},\"ghost_additions\":{{{}}},\"ghost_refused\":[{}]",
+                    s.uncovered_ghosts_after,
+                    fmt_map(&s.ghost_additions),
+                    fmt_refused(&s.ghost_refused),
+                )
+            } else {
+                String::new()
+            };
             extra.push_str(&format!(
-                ",\"suggestion\":{{\"refused\":[{refused}],\"additions\":{{{additions}}},\"before_misses\":{},\"after_misses\":{},\"additional_tracked_paths\":{},\"collateral_tracked_paths\":{}}}",
+                ",\"suggestion\":{{\"refused\":[{refused}],\"additions\":{{{additions}}},\"before_misses\":{},\"after_misses\":{},\"additional_tracked_paths\":{},\"collateral_tracked_paths\":{}{ghost_fields}}}",
                 s.before_misses,
                 s.after_misses,
                 s.additional_tracked_paths,
                 s.collateral_tracked_paths
+            ));
+        } else if let Some(reason) = &self.suggestion_suppressed {
+            extra.push_str(&format!(
+                ",\"suggestion_suppressed\":{}",
+                json::quote(reason)
             ));
         }
         if !self.floor_shortfalls.is_empty() {
@@ -476,13 +498,30 @@ impl Report {
     }
 
     pub fn text(&self) -> String {
+        self.text_styled(false)
+    }
+
+    /// Render the human-readable report, optionally adding subtle ANSI colors for a TTY.
+    pub fn text_styled(&self, color: bool) -> String {
         use std::fmt::Write;
+        let (red, yellow, green, dim, bold, reset) = if color {
+            (
+                "\x1b[1;31m",
+                "\x1b[1;33m",
+                "\x1b[32m",
+                "\x1b[2m",
+                "\x1b[1m",
+                "\x1b[0m",
+            )
+        } else {
+            ("", "", "", "", "", "")
+        };
         let mut out = String::new();
         for w in &self.misses {
             let p = format_path_display(&w.path);
             writeln!(
                 out,
-                "job {j} opened {p}, but changing {p} does not select {j} (revision {}, features {})",
+                "{red}MISS:{reset} job {j} opened {p}, but changing {p} does not select {j} (revision {}, features {})",
                 w.revision,
                 json::array(&w.feature_set),
                 j = w.job_id
@@ -491,28 +530,29 @@ impl Report {
             if self.explain
                 && let Some(reason) = &w.reason
             {
-                writeln!(out, "  reason: {}", reason.summary(&w.job_id)).unwrap();
+                writeln!(out, "{dim}  reason: {}{reset}", reason.summary(&w.job_id)).unwrap();
             }
         }
         for g in &self.ghost_misses {
             let p = format_path_display(&g.path);
+            let kind = ghost_subject_kind(&g.path);
             writeln!(
                 out,
-                "GHOST MISS: job {j} probed {p} (ENOENT); creating this file would NOT trigger job {j}",
+                "{yellow}GHOST MISS:{reset} job {j} probed {p} (ENOENT); creating this {kind} would NOT trigger job {j}",
                 j = g.job_id
             )
             .unwrap();
             if self.explain
                 && let Some(reason) = &g.reason
             {
-                writeln!(out, "  reason: {}", reason.summary(&g.job_id)).unwrap();
+                writeln!(out, "{dim}  reason: {}{reset}", reason.summary(&g.job_id)).unwrap();
             }
         }
         if let Some(diff) = &self.diff {
             for w in &diff.newly_missed {
                 writeln!(
                     out,
-                    "diff newly missed: job {} opened {} (was covered by base rules)",
+                    "{red}diff newly missed:{reset} job {} opened {} (was covered by base rules)",
                     w.job_id,
                     format_path_display(&w.path)
                 )
@@ -530,7 +570,7 @@ impl Report {
             for w in &diff.newly_covered {
                 writeln!(
                     out,
-                    "diff newly covered: job {} opened {} (previously missed by base rules)",
+                    "{green}diff newly covered:{reset} job {} opened {} (previously missed by base rules)",
                     w.job_id,
                     format_path_display(&w.path)
                 )
@@ -545,9 +585,11 @@ impl Report {
             )
             .unwrap();
         }
-        if let Some(s) = &self.suggestion {
+        if let Some(reason) = &self.suggestion_suppressed {
+            writeln!(out, "{yellow}suggestion suppressed:{reset} {reason}").unwrap();
+        } else if let Some(s) = &self.suggestion {
             if !s.refused.is_empty() {
-                writeln!(out, "suggestion refused:").unwrap();
+                writeln!(out, "{yellow}suggestion refused:{reset}").unwrap();
                 for r in &s.refused {
                     writeln!(
                         out,
@@ -558,20 +600,29 @@ impl Report {
                     )
                     .unwrap();
                 }
-            } else {
-                writeln!(out, "suggested rules:").unwrap();
+            } else if !s.additions.is_empty() {
+                writeln!(out, "{bold}suggested rules:{reset}").unwrap();
                 for (job, pats) in &s.additions {
                     writeln!(out, "  {job}:").unwrap();
                     for pat in pats {
                         writeln!(out, "    - '{pat}'").unwrap();
                     }
                 }
-                writeln!(
-                    out,
-                    "Before: {} misses -> After: {} misses",
-                    s.before_misses, s.after_misses
-                )
-                .unwrap();
+                if s.ghosts_checked {
+                    writeln!(
+                        out,
+                        "Before: {} misses -> {green}After: {} misses{reset} ({yellow}ghosts still uncovered: {}{reset})",
+                        s.before_misses, s.after_misses, s.uncovered_ghosts_after
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        out,
+                        "Before: {} misses -> {green}After: {} misses{reset}",
+                        s.before_misses, s.after_misses
+                    )
+                    .unwrap();
+                }
                 writeln!(
                     out,
                     "Additional tracked paths selected: {} ({} collateral)",
@@ -579,16 +630,52 @@ impl Report {
                 )
                 .unwrap();
             }
+            if s.ghosts_checked && s.uncovered_ghosts_after > 0 {
+                if s.additions.is_empty() && s.refused.is_empty() {
+                    writeln!(
+                        out,
+                        "{yellow}ghosts still uncovered: {}{reset}",
+                        s.uncovered_ghosts_after
+                    )
+                    .unwrap();
+                }
+                if !s.ghost_additions.is_empty() {
+                    writeln!(
+                        out,
+                        "{bold}optional ghost rules{reset} {dim}(if you also want to cover ENOENT probes){reset}:"
+                    )
+                    .unwrap();
+                    for (job, pats) in &s.ghost_additions {
+                        writeln!(out, "  {job}:").unwrap();
+                        for pat in pats {
+                            writeln!(out, "    - '{pat}'").unwrap();
+                        }
+                    }
+                }
+                if !s.ghost_refused.is_empty() {
+                    writeln!(out, "{yellow}optional ghost rules refused:{reset}").unwrap();
+                    for r in &s.ghost_refused {
+                        writeln!(
+                            out,
+                            "  job {} path {}: {}",
+                            r.job_id,
+                            format_path_display(&r.path),
+                            r.reason
+                        )
+                        .unwrap();
+                    }
+                }
+            }
         }
         for item in &self.absent {
             match (&item.job_id, &item.feature_set) {
-                (None, _) => writeln!(out, "absent: empty observation set").unwrap(),
+                (None, _) => writeln!(out, "{red}absent:{reset} empty observation set").unwrap(),
                 (Some(job), None) => {
-                    writeln!(out, "absent: no observation for job {job}").unwrap();
+                    writeln!(out, "{yellow}absent:{reset} no observation for job {job}").unwrap();
                 }
                 (Some(job), Some(features)) => writeln!(
                     out,
-                    "absent: no observation for job {job} with features {}",
+                    "{yellow}absent:{reset} no observation for job {job} with features {}",
                     json::array(features)
                 )
                 .unwrap(),
@@ -597,7 +684,7 @@ impl Report {
         for item in &self.incomplete {
             writeln!(
                 out,
-                "incomplete: job {} at {} (features {})",
+                "{red}incomplete:{reset} job {} at {} (features {})",
                 item.job_id,
                 item.revision,
                 json::array(&item.feature_set)
@@ -608,19 +695,19 @@ impl Report {
             match (&floor.job_id, &floor.feature_set) {
                 (None, _) => writeln!(
                     out,
-                    "evidence: checked {} paths (minimum {})",
+                    "{red}evidence:{reset} checked {} paths (minimum {})",
                     floor.checked_paths, floor.min_paths
                 )
                 .unwrap(),
                 (Some(job), None) => writeln!(
                     out,
-                    "evidence: job {job} checked {} paths (minimum {})",
+                    "{red}evidence:{reset} job {job} checked {} paths (minimum {})",
                     floor.checked_paths, floor.min_paths
                 )
                 .unwrap(),
                 (Some(job), Some(features)) => writeln!(
                     out,
-                    "evidence: job {job} with features {} checked {} paths (minimum {})",
+                    "{red}evidence:{reset} job {job} with features {} checked {} paths (minimum {})",
                     json::array(features),
                     floor.checked_paths,
                     floor.min_paths
@@ -633,14 +720,19 @@ impl Report {
             .iter()
             .any(|gap| gap == "checked 0 paths")
         {
-            writeln!(out, "evidence: checked 0 paths").unwrap();
+            writeln!(out, "{red}evidence:{reset} checked 0 paths").unwrap();
         }
         for error in &self.errors {
-            writeln!(out, "unknown: {error}").unwrap();
+            writeln!(out, "{red}unknown:{reset} {error}").unwrap();
         }
+        let summary_tone = match self.exit_code() {
+            0 => green,
+            1 => red,
+            _ => yellow,
+        };
         write!(
             out,
-            "checked {} paths, covered {}, misses {}, unknown traces {}, absent {}, incomplete {}",
+            "{summary_tone}checked {} paths, covered {}, misses {}, unknown traces {}, absent {}, incomplete {}",
             self.checked_paths,
             self.covered_paths,
             self.misses.len(),
@@ -658,10 +750,29 @@ impl Report {
             )
             .unwrap();
         }
+        write!(out, "{reset}").unwrap();
         if let Some(blind) = &self.blind_spots {
-            write!(out, "\n\n{}", blind.text()).unwrap();
+            write!(out, "\n\n{}", blind.text_styled(color)).unwrap();
         }
         out
+    }
+
+    /// Suppress `--suggest` output whenever the report has exit code 2 (incomplete
+    /// trace, inspection error, or strict evidence gap) so partial observations can
+    /// never claim `After: 0 misses`.
+    pub fn suppress_suggestion_if_incomplete(&mut self) {
+        if self.exit_code() == 2 && (self.suggest_requested || self.suggestion.is_some()) {
+            self.suggestion = None;
+            if self.suggestion_suppressed.is_none() {
+                self.suggestion_suppressed = Some(SUPPRESS_REASON.into());
+            }
+        }
+    }
+
+    /// Render a self-contained, script-free HTML audit report with a tracked-file × job
+    /// matrix styled in the Thulite Vein aesthetic.
+    pub fn to_html(&self, repo: &Repository, rules: Option<&Rules>) -> String {
+        html::render_audit(self, repo, rules)
     }
 
     /// Notes jobs the policy asked for and did not see. In the strict profile,
@@ -760,6 +871,7 @@ impl Report {
         {
             self.evidence_gaps.push("checked 0 paths".into());
         }
+        self.suppress_suggestion_if_incomplete();
     }
 }
 
@@ -783,6 +895,7 @@ pub fn audit_with_options(
         fail_on_ghosts: options.fail_on_ghosts,
         explain: options.explain,
         diff: options.base_selector.map(|_| DiffSummary::default()),
+        suggest_requested: options.suggest,
         ..Report::default()
     };
     if observations.is_empty() {
@@ -829,9 +942,19 @@ pub fn audit_with_options(
                 Ok((covered, reason)) => {
                     report.checked_paths += 1;
                     checked_for_obs.insert(path.clone());
+                    report
+                        .observed_by_job
+                        .entry(obs.job_id.clone())
+                        .or_default()
+                        .insert(path.clone());
                     let witness_reason = if options.explain { reason } else { None };
                     if covered {
                         report.covered_paths += 1;
+                        report
+                            .covered_by_job
+                            .entry(obs.job_id.clone())
+                            .or_default()
+                            .insert(path.clone());
                     } else {
                         report.misses.push(Witness {
                             revision: obs.revision.clone(),
@@ -886,12 +1009,23 @@ pub fn audit_with_options(
                     ghosts.insert(norm);
                 }
             }
+            trace::collapse_ghost_prefixes(&mut ghosts);
             for ghost in ghosts {
                 match selector.explain(obs, &ghost) {
                     Ok((covered, reason)) => {
                         report.checked_ghost_paths += 1;
+                        report
+                            .ghosts_by_job
+                            .entry(obs.job_id.clone())
+                            .or_default()
+                            .insert(ghost.clone());
                         if covered {
                             report.covered_ghost_paths += 1;
+                            report
+                                .covered_ghosts_by_job
+                                .entry(obs.job_id.clone())
+                                .or_default()
+                                .insert(ghost);
                         } else {
                             report.ghost_misses.push(GhostWitness {
                                 revision: obs.revision.clone(),
@@ -913,15 +1047,25 @@ pub fn audit_with_options(
         report.unknown_traces += usize::from(unknown);
     }
 
-    if options.suggest && !report.misses.is_empty() {
+    if options.suggest {
         if let Some(rules) = selector.as_rules() {
-            report.suggestion = Some(compute_suggestion(
-                repo,
-                observations,
-                rules,
-                &report.misses,
-            ));
-        } else {
+            if report.exit_code() == 2 {
+                report.suppress_suggestion_if_incomplete();
+            } else if !report.misses.is_empty()
+                || (report.check_ghosts && !report.ghost_misses.is_empty())
+            {
+                report.suggestion = Some(suggest::compute_suggestion(
+                    repo,
+                    observations,
+                    rules,
+                    &report.misses,
+                    report.check_ghosts,
+                    &report.ghost_misses,
+                ));
+            }
+        } else if !report.misses.is_empty()
+            || (report.check_ghosts && !report.ghost_misses.is_empty())
+        {
             report
                 .errors
                 .push("--suggest requires --rules, --github-workflow, or --dorny-filters".into());
@@ -929,139 +1073,6 @@ pub fn audit_with_options(
     }
 
     report
-}
-
-fn compute_suggestion(
-    repo: &Repository,
-    observations: &[Observation],
-    rules: &Rules,
-    misses: &[Witness],
-) -> Suggestion {
-    let before_misses = misses.len();
-    let mut missed_by_job: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for w in misses {
-        missed_by_job
-            .entry(w.job_id.clone())
-            .or_default()
-            .insert(w.path.clone());
-    }
-
-    let mut additions: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut refused = Vec::new();
-    for (job, paths) in &missed_by_job {
-        for path in paths {
-            let pattern = if rules.is_sealed(job) {
-                Err("every pattern of this filter must match (predicate-quantifier 'every'), so adding one narrows it".into())
-            } else {
-                rules.literal_pattern(path)
-            };
-            match pattern {
-                Ok(pattern) => {
-                    additions.entry(job.clone()).or_default().push(pattern);
-                }
-                Err(reason) => {
-                    refused.push(RefusedSuggestion {
-                        job_id: job.clone(),
-                        path: path.clone(),
-                        reason,
-                    });
-                }
-            }
-        }
-    }
-
-    if !refused.is_empty() {
-        return Suggestion {
-            additions: BTreeMap::new(),
-            before_misses,
-            after_misses: before_misses,
-            additional_tracked_paths: 0,
-            collateral_tracked_paths: 0,
-            refused,
-        };
-    }
-
-    let patched = match rules.with_appended_rules(&additions) {
-        Ok(patched) => patched,
-        Err(reason) => {
-            return Suggestion {
-                additions: BTreeMap::new(),
-                before_misses,
-                after_misses: before_misses,
-                additional_tracked_paths: 0,
-                collateral_tracked_paths: 0,
-                refused: vec![RefusedSuggestion {
-                    job_id: String::from("*"),
-                    path: String::from("*"),
-                    reason,
-                }],
-            };
-        }
-    };
-
-    // Replay against all observations to prove misses drop to zero.
-    let replayed = audit(repo, observations, &patched);
-    let after_misses = replayed.misses.len();
-    if after_misses > 0 {
-        let mut residual = Vec::new();
-        for w in replayed.misses {
-            residual.push(RefusedSuggestion {
-                job_id: w.job_id,
-                path: w.path,
-                reason: "replayed literal suggestion did not cover path".into(),
-            });
-        }
-        return Suggestion {
-            additions: BTreeMap::new(),
-            before_misses,
-            after_misses,
-            additional_tracked_paths: 0,
-            collateral_tracked_paths: 0,
-            refused: residual,
-        };
-    }
-
-    // Replay against the entire tracked manifest to measure exact blast radius.
-    let mut additional_tracked_paths = 0;
-    let mut collateral_tracked_paths = 0;
-    for (job, missed_set) in &missed_by_job {
-        for tracked_path in repo.tracked_paths() {
-            let before_sel = rules.explain_job(job, tracked_path).0;
-            let after_sel = patched.explain_job(job, tracked_path).0;
-            if !before_sel && after_sel {
-                additional_tracked_paths += 1;
-                if !missed_set.contains(tracked_path) {
-                    collateral_tracked_paths += 1;
-                }
-            }
-        }
-    }
-
-    if collateral_tracked_paths > 0 {
-        return Suggestion {
-            additions: BTreeMap::new(),
-            before_misses,
-            after_misses: before_misses,
-            additional_tracked_paths,
-            collateral_tracked_paths,
-            refused: vec![RefusedSuggestion {
-                job_id: String::from("*"),
-                path: String::from("*"),
-                reason: format!(
-                    "literal suggestion unexpectedly selected {collateral_tracked_paths} collateral tracked path(s)"
-                ),
-            }],
-        };
-    }
-
-    Suggestion {
-        additions,
-        before_misses,
-        after_misses,
-        additional_tracked_paths,
-        collateral_tracked_paths,
-        refused: Vec::new(),
-    }
 }
 
 #[cfg(test)]
@@ -1418,5 +1429,87 @@ mod tests {
             },
         );
         assert_eq!(strict_ghosts.exit_code(), 1);
+    }
+
+    #[test]
+    fn incomplete_trace_suppresses_suggestions_never_claims_zero_misses() {
+        let tmp = Temp::new();
+        let repo = Repository::new(&tmp.0, ["Cargo.toml".into(), "src/lib.rs".into()]).unwrap();
+        let rules = Rules::parse("check:\n  - 'src/**'\n").unwrap();
+        let partial = sample("check", &["Cargo.toml", "src/lib.rs"], false);
+        let report = audit_with_options(
+            &repo,
+            &[partial],
+            &rules,
+            &AuditOptions {
+                check_ghosts: false,
+                fail_on_ghosts: false,
+                explain: true,
+                suggest: true,
+                base_selector: None,
+            },
+        );
+        assert_eq!(report.exit_code(), 2);
+        assert!(report.suggestion.is_none());
+        assert!(report.suggestion_suppressed.is_some());
+        let text = report.text();
+        assert!(text.contains("MISS: job check opened Cargo.toml"), "{text}");
+        assert!(text.contains("suggestion suppressed:"), "{text}");
+        assert!(!text.contains("After: 0 misses"), "{text}");
+        let json = report.to_json();
+        assert!(json.contains("\"suggestion_suppressed\":"), "{json}");
+        assert!(!json.contains("\"after_misses\":0"), "{json}");
+    }
+
+    #[test]
+    fn suggest_with_ghosts_reports_uncovered_count_optional_tier_and_dir_wording() {
+        let tmp = Temp::new();
+        let repo = Repository::new(&tmp.0, ["Cargo.toml".into(), "src/lib.rs".into()]).unwrap();
+        let rules = Rules::parse("check:\n  - 'src/**'\n").unwrap();
+        let mut obs = sample("check", &["Cargo.toml", "src/lib.rs"], true);
+        obs.ghost_paths = vec![
+            ".cargo".into(),
+            ".cargo/config".into(),
+            ".cargo/config.toml".into(),
+            "benches".into(),
+            "build.rs".into(),
+        ];
+        let report = audit_with_options(
+            &repo,
+            &[obs],
+            &rules,
+            &AuditOptions {
+                check_ghosts: true,
+                fail_on_ghosts: false,
+                explain: false,
+                suggest: true,
+                base_selector: None,
+            },
+        );
+        assert_eq!(report.exit_code(), 1);
+        // `.cargo` collapsed because `.cargo/config` and `.cargo/config.toml` exist.
+        assert_eq!(report.ghost_misses.len(), 4);
+        let text = report.text();
+        assert!(text.contains("MISS: job check opened Cargo.toml"), "{text}");
+        assert!(!text.contains("probed .cargo (ENOENT)"), "{text}");
+        assert!(
+            text.contains(
+                "GHOST MISS: job check probed benches (ENOENT); creating this directory/path would NOT trigger job check"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "GHOST MISS: job check probed build.rs (ENOENT); creating this file would NOT trigger job check"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Before: 1 misses -> After: 0 misses (ghosts still uncovered: 4)"),
+            "{text}"
+        );
+        assert!(text.contains("optional ghost rules"), "{text}");
+        assert!(text.contains("    - '.cargo/**'"), "{text}");
+        assert!(text.contains("    - 'build.rs'"), "{text}");
     }
 }

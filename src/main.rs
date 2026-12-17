@@ -6,73 +6,92 @@ use skiptrace::{
     extract_dorny_filters, extract_github_workflow, observation_lines, trace,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     ffi::OsString,
     fs,
+    io::{IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     sync::atomic::{AtomicU64, Ordering},
+    thread,
 };
 
 const STRACE_FILTER: &str = "trace=?open,openat,?openat2,?stat,?stat64,?lstat,?lstat64,newfstatat,?fstatat64,?statx,?access,faccessat,?faccessat2,?readlink,readlinkat,statfs,execve,?execveat,clone,?clone3,?fork,?vfork,chdir,fchdir,close,?close_range,dup,?dup2,dup3,fcntl,?fcntl64,getcwd,wait4,waitid,exit,exit_group,chroot,pivot_root,setns,unshare,mount,?move_mount,umount2,?io_uring_setup,?io_uring_enter,?io_uring_register,?open_by_handle_at,?pidfd_getfd,recvmsg,?recvmmsg,?recvmmsg_time64";
 
-const HELP: &str = "skiptrace run --repo DIR --job ID [--revision REV] [--feature NAME]...
-              [--rules FILE | --github-workflow FILE | --dorny-filters FILE |
-               --selector-cmd EXECUTABLE] [--dorny-quantifier some|every]
-              [--out JSONL] [--keep-trace FILE] [--glob-dialect default|github]
-              [--workflow-event push|pull_request] [--base-rules FILE]
-              [--strict] [--require-job JOB[=FEATURE,...]]... [--min-paths N]
-              [--allow-nonzero-root] [--ghosts] [--fail-on-ghosts]
-              [--explain] [--suggest] [--blind-spots] [--json]
-              [--evidence FILE] [--sarif FILE]
-              -- CMD [ARGS...]
-skiptrace observe --repo DIR --trace FILE --job ID --revision REV
-                  [--feature NAME]... [--allow-nonzero-root] [--ghosts] [--out JSONL]
-skiptrace audit --repo DIR (--observations JSONL | --trace FILE --job ID --revision REV)
-                (--rules FILE | --github-workflow FILE | --dorny-filters FILE |
-                 --selector-cmd EXECUTABLE) [--dorny-quantifier some|every]
-                [--glob-dialect default|github] [--workflow-event push|pull_request]
-                [--base-rules FILE] [--strict] [--require-job JOB[=FEATURE,...]]...
-                [--min-paths N] [--allow-nonzero-root] [--ghosts] [--fail-on-ghosts]
-                [--explain] [--suggest] [--blind-spots] [--json]
-                [--evidence FILE] [--sarif FILE]
-skiptrace blind-spots --repo DIR
-                (--rules FILE | --github-workflow FILE | --dorny-filters FILE)
-                [--manifest FILE] [--format text|json] [--html FILE]
-                [--evidence FILE] [--fail-on-blind-spots]
-skiptrace extract-rules (--dorny-filters FILE | --github-workflow FILE)
-                [--dorny-quantifier some|every] [--workflow-event EVENT] [--out FILE]
+const HELP: &str = "skiptrace — Find CI path filters that miss files a job actually reads.
+Traces real commands under Linux strace (or audits saved JSONL observations)
+and reports uncovered reads, ENOENT ghost probes, and repo-wide blind spots.
 
---manifest FILE         UTF-8 tracked paths, one per line (default: git ls-files -z)
---cwd DIR               initial trace cwd, relative to --repo or absolute (default: repo root)
---feature NAME          feature active during the traced run (repeatable)
---glob-dialect DIALECT  rule pattern dialect: default or github
---github-workflow FILE  extract static on.push/on.pull_request paths or paths-ignore
---workflow-event EVENT  disambiguate workflow trigger: push or pull_request
---dorny-filters FILE    read dorny/paths-filter groups from a filters file, or from inline
-                        'filters: |' steps of a workflow; a group name acts as the job ID
---dorny-quantifier Q    predicate-quantifier of a filters file: some (default) or every
---base-rules FILE       compare OLD rules against NEW rules (newly/previously missed, newly covered)
---require-job JOB       job that must be observed, or JOB=feat,feat for that feature set
---min-paths N           minimum unique tracked paths per required job (enforced under --strict)
---strict                exit 2 when evidence floor fails or a required job is absent
---allow-nonzero-root    allow root traced command to exit nonzero without failing the trace
---ghosts                capture and audit failed ENOENT probes inside the repository root
---fail-on-ghosts        exit 1 on uncovered ghost ENOENT probes (implies --ghosts)
---explain               print matching/negating rule provenance for each miss
---suggest               compute and replay minimal faithful literal rules with blast radius
---blind-spots           add tracked files that no job filter selects (never changes the exit)
---fail-on-blind-spots   exit 1 from blind-spots when a tracked file is selected by no job
---html FILE             write a self-contained coverage matrix page to FILE
---evidence FILE         write thulite-evidence-v1 JSON report to FILE
---sarif FILE            write SARIF 2.1.0 report to FILE (executionSuccessful: false on exit 2)
---out JSONL             write canonical observation JSONL to FILE
---keep-trace FILE       preserve raw strace capture at FILE instead of deleting temp trace
-Under run, CMD inherits stdin and stderr. Its stdout goes to stderr when skiptrace itself
-prints a report or JSONL, and stays on stdout for a capture that only writes --out FILE.
-Exit 0: checked inputs covered. 1: selector miss (or ghost miss with --fail-on-ghosts).
-2: inspection error, incomplete trace, or strict evidence gap. Exit 2 wins over a miss.
+Example:
+  skiptrace run --repo . --job check --rules filters.yml --explain --suggest -- cargo check
+
+Exit codes:
+  0  checked inputs covered (or observe / blind-spots succeeded)
+  1  selector miss (or ghost miss with --fail-on-ghosts, or blind spot with --fail-on-blind-spots)
+  2  inspection error, incomplete trace, or strict evidence gap (exit 2 wins over a miss)
+
+Usage:
+  skiptrace run --repo DIR --job ID [--revision REV] [--feature NAME]...
+                [--rules FILE | --github-workflow FILE | --dorny-filters FILE |
+                 --selector-cmd EXECUTABLE] [--dorny-quantifier some|every]
+                [--out JSONL] [--keep-trace FILE] [--glob-dialect default|github]
+                [--workflow-event push|pull_request] [--base-rules FILE]
+                [--strict] [--require-job JOB[=FEATURE,...]]... [--min-paths N]
+                [--allow-nonzero-root] [--show-cmd-output] [--ghosts] [--fail-on-ghosts]
+                [--explain] [--suggest] [--blind-spots] [--html FILE] [--json]
+                [--evidence FILE] [--sarif FILE]
+                -- CMD [ARGS...]
+  skiptrace observe --repo DIR --trace FILE --job ID --revision REV
+                    [--feature NAME]... [--allow-nonzero-root] [--ghosts] [--out JSONL]
+  skiptrace audit --repo DIR (--observations JSONL | --trace FILE --job ID --revision REV)
+                  (--rules FILE | --github-workflow FILE | --dorny-filters FILE |
+                   --selector-cmd EXECUTABLE) [--dorny-quantifier some|every]
+                  [--glob-dialect default|github] [--workflow-event push|pull_request]
+                  [--base-rules FILE] [--strict] [--require-job JOB[=FEATURE,...]]...
+                  [--min-paths N] [--allow-nonzero-root] [--ghosts] [--fail-on-ghosts]
+                  [--explain] [--suggest] [--blind-spots] [--html FILE] [--json]
+                  [--evidence FILE] [--sarif FILE]
+  skiptrace blind-spots --repo DIR
+                  (--rules FILE | --github-workflow FILE | --dorny-filters FILE)
+                  [--manifest FILE] [--format text|json] [--html FILE]
+                  [--evidence FILE] [--fail-on-blind-spots]
+  skiptrace extract-rules (--dorny-filters FILE | --github-workflow FILE)
+                  [--dorny-quantifier some|every] [--workflow-event EVENT] [--out FILE]
+  skiptrace --version | -V
+
+Options:
+  --manifest FILE         UTF-8 tracked paths, one per line (default: git ls-files -z)
+  --cwd DIR               initial trace cwd, relative to --repo or absolute (default: repo root)
+  --feature NAME          feature active during the traced run (repeatable)
+  --glob-dialect DIALECT  rule pattern dialect: default or github
+  --github-workflow FILE  extract static on.push/on.pull_request paths or paths-ignore
+  --workflow-event EVENT  disambiguate workflow trigger: push or pull_request
+  --dorny-filters FILE    read dorny/paths-filter groups from a filters file, or from inline
+                          'filters: |' steps of a workflow; a group name acts as the job ID
+  --dorny-quantifier Q    predicate-quantifier of a filters file: some (default) or every
+  --base-rules FILE       compare OLD rules against NEW rules (newly/previously missed, newly covered)
+  --require-job JOB       job that must be observed, or JOB=feat,feat for that feature set
+  --min-paths N           minimum unique tracked paths per required job (enforced under --strict)
+  --strict                exit 2 when evidence floor fails or a required job is absent
+  --allow-nonzero-root    allow root traced command to exit nonzero without failing the trace
+  --show-cmd-output       pass traced command stdout through instead of suppressing it by default
+  --ghosts                capture and audit failed ENOENT probes inside the repository root
+  --fail-on-ghosts        exit 1 on uncovered ghost ENOENT probes (implies --ghosts)
+  --explain               print matching/negating rule provenance for each miss
+  --suggest               compute and replay minimal faithful literal rules with blast radius
+  --blind-spots           add tracked files that no job filter selects (never changes the exit)
+  --fail-on-blind-spots   exit 1 from blind-spots when a tracked file is selected by no job
+  --html FILE             write a self-contained HTML coverage/audit matrix page to FILE
+  --evidence FILE         write thulite-evidence-v1 JSON report to FILE
+  --sarif FILE            write SARIF 2.1.0 report to FILE (executionSuccessful: false on exit 2)
+  --out JSONL             write canonical observation JSONL to FILE
+  --keep-trace FILE       preserve raw strace capture at FILE instead of deleting temp trace
+
+Under run, CMD inherits stdin and stderr while its stdout is suppressed by default (printing a
+tail to stderr on nonzero exit) so the audit report owns the terminal. Pass --show-cmd-output
+to stream CMD's stdout (to stderr when skiptrace writes a report/JSONL to stdout, or to stdout
+when only --out FILE is written). Set NO_COLOR=1 to disable TTY ANSI colors.
 Absent observations, incomplete traces and selector misses are reported apart.
 Observations never authorize skipping a job.";
 
@@ -95,10 +114,21 @@ const AUDIT_ONLY: &[&str] = &[
     "--selector-cmd",
     "--evidence",
     "--sarif",
+    "--html",
 ];
 
 /// Options that only the `blind-spots` command takes.
-const MATRIX_ONLY: &[&str] = &["--html", "--format", "--fail-on-blind-spots"];
+const MATRIX_ONLY: &[&str] = &["--format", "--fail-on-blind-spots"];
+
+fn use_color() -> bool {
+    if env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    if env::var_os("TERM").is_some_and(|t| t == "dumb") {
+        return false;
+    }
+    std::io::stdout().is_terminal()
+}
 
 #[derive(Default)]
 struct Args {
@@ -109,6 +139,7 @@ struct Args {
     json: bool,
     strict: bool,
     allow_nonzero_root: bool,
+    show_cmd_output: bool,
     ghosts: bool,
     fail_on_ghosts: bool,
     explain: bool,
@@ -125,6 +156,7 @@ impl Args {
                 "--json" => Some(&mut a.json),
                 "--strict" => Some(&mut a.strict),
                 "--allow-nonzero-root" => Some(&mut a.allow_nonzero_root),
+                "--show-cmd-output" | "--passthrough-output" => Some(&mut a.show_cmd_output),
                 "--ghosts" => Some(&mut a.ghosts),
                 "--fail-on-ghosts" => Some(&mut a.fail_on_ghosts),
                 "--explain" => Some(&mut a.explain),
@@ -166,7 +198,7 @@ impl Args {
     fn parse_capture(it: impl Iterator<Item = String>) -> Result<Self> {
         let args = Self::parse(it)?;
         if args.given(MATRIX_ONLY) {
-            return Err("--html, --format, and --fail-on-blind-spots apply to blind-spots".into());
+            return Err("--format and --fail-on-blind-spots apply to blind-spots".into());
         }
         Ok(args)
     }
@@ -518,6 +550,7 @@ struct AuditPlan {
     policy: Policy,
     evidence_path: Option<String>,
     sarif_path: Option<String>,
+    html_path: Option<String>,
     strace_version: Option<String>,
     flags: Args,
 }
@@ -530,6 +563,7 @@ impl AuditPlan {
         }
         let evidence_path = args.values.remove("--evidence");
         let sarif_path = args.values.remove("--sarif");
+        let html_path = args.values.remove("--html");
         let policy = args.policy()?;
         args.done()?;
         Ok(Self {
@@ -537,6 +571,7 @@ impl AuditPlan {
             policy,
             evidence_path,
             sarif_path,
+            html_path,
             strace_version: None,
             flags: args,
         })
@@ -549,7 +584,7 @@ impl AuditPlan {
         runs: &[Observation],
         unknown: Vec<String>,
         issue: Option<String>,
-        inputs: Inputs,
+        mut inputs: Inputs,
     ) -> Result<u8> {
         let flags = &self.flags;
         let options = AuditOptions {
@@ -572,8 +607,18 @@ impl AuditPlan {
         report.errors.extend(unknown);
         report.errors.extend(issue);
         report.apply_policy(runs, &self.policy);
+        if flags.suggest {
+            report.suppress_suggestion_if_incomplete();
+        }
         if flags.blind_spots {
             report.blind_spots = Some(blind_spots(repo, self.built.rules("--blind-spots")?)?);
+        }
+        if let Some(path) = &self.html_path {
+            let html = report.to_html(repo, self.built.selector.as_rules());
+            write_output(path, &html)?;
+            inputs
+                .subjects
+                .push(Subject::new("html_report", path, html.as_bytes()));
         }
 
         if let Some(path) = &self.evidence_path {
@@ -593,11 +638,34 @@ impl AuditPlan {
             if flags.json {
                 report.to_json()
             } else {
-                report.text()
+                report.text_styled(use_color())
             }
         );
         Ok(report.exit_code())
     }
+}
+
+const STDOUT_TAIL_LIMIT: usize = 4096;
+
+fn drain_tail(mut stream: impl Read) -> Vec<u8> {
+    let mut ring = VecDeque::with_capacity(STDOUT_TAIL_LIMIT);
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if n >= STDOUT_TAIL_LIMIT {
+                    ring.clear();
+                    ring.extend(&buf[n - STDOUT_TAIL_LIMIT..n]);
+                } else {
+                    let overflow = (ring.len() + n).saturating_sub(STDOUT_TAIL_LIMIT);
+                    ring.drain(..overflow);
+                    ring.extend(&buf[..n]);
+                }
+            }
+        }
+    }
+    ring.into_iter().collect()
 }
 
 fn run_capture(raw_args: Vec<String>) -> Result<u8> {
@@ -625,6 +693,7 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
         .unwrap_or_else(|| default_revision(repo.root()));
     let cwd = args.values.remove("--cwd").unwrap_or_else(|| ".".into());
     let out_path = args.values.remove("--out");
+    let show_cmd_output = args.show_cmd_output;
     let feature_set = std::mem::take(&mut args.features);
     let import_options = trace::ImportOptions {
         allow_nonzero_root: args.allow_nonzero_root,
@@ -656,22 +725,53 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
         .canonicalize()
         .map_err(|e| format!("initial cwd: {e}"))?;
 
-    // Nothing the command prints is held in memory. Its stdout moves to stderr
-    // only when this process writes a report or JSONL to its own stdout.
-    let command_stdout = if plan.is_some() || out_path.is_none() {
-        Stdio::from(std::io::stderr())
+    // By default, suppress command stdout (keeping only a bounded 4 KiB tail in
+    // constant memory in case the command exits nonzero) so the audit report owns
+    // the terminal cleanly. --show-cmd-output streams stdout directly.
+    let (status, stdout_tail) = if show_cmd_output {
+        let command_stdout = if plan.is_some() || out_path.is_none() {
+            Stdio::from(std::io::stderr())
+        } else {
+            Stdio::inherit()
+        };
+        let status = Command::new("strace")
+            .current_dir(&workdir)
+            .args(["-f", "-y", "-s", "4096", "-e", STRACE_FILTER, "-o"])
+            .arg(&trace_file.path)
+            .arg("--")
+            .args(cmd_args)
+            .stdout(command_stdout)
+            .status()
+            .map_err(|e| format!("launch strace: {e}"))?;
+        (status, Vec::new())
     } else {
-        Stdio::inherit()
+        let mut child = Command::new("strace")
+            .current_dir(&workdir)
+            .args(["-f", "-y", "-s", "4096", "-e", STRACE_FILTER, "-o"])
+            .arg(&trace_file.path)
+            .arg("--")
+            .args(cmd_args)
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("launch strace: {e}"))?;
+        let reader = child
+            .stdout
+            .take()
+            .map(|stream| thread::spawn(move || drain_tail(stream)));
+        let status = child.wait().map_err(|e| format!("wait strace: {e}"))?;
+        let tail = reader
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        (status, tail)
     };
-    let status = Command::new("strace")
-        .current_dir(&workdir)
-        .args(["-f", "-y", "-s", "4096", "-e", STRACE_FILTER, "-o"])
-        .arg(&trace_file.path)
-        .arg("--")
-        .args(cmd_args)
-        .stdout(command_stdout)
-        .status()
-        .map_err(|e| format!("launch strace: {e}"))?;
+    if !status.success() && !import_options.allow_nonzero_root && !stdout_tail.is_empty() {
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "--- command stdout (tail) ---");
+        let _ = stderr.write_all(&stdout_tail);
+        if !stdout_tail.ends_with(b"\n") {
+            let _ = writeln!(stderr);
+        }
+    }
 
     let raw_trace = fs::read_to_string(&trace_file.path)
         .map_err(|e| format!("read trace {}: {e}", trace_file.path.display()))?;
@@ -780,7 +880,7 @@ fn blind_spots_report(mut args: Args) -> Result<u8> {
         if json {
             matrix.to_json()
         } else {
-            matrix.text()
+            matrix.text_styled(use_color())
         }
     );
     Ok(u8::from(
@@ -817,19 +917,28 @@ fn extract_rules(mut args: Args) -> Result<u8> {
 }
 
 fn run(mut it: impl Iterator<Item = String>) -> Result<u8> {
-    let mode = it.next().ok_or(HELP)?;
+    let Some(mode) = it.next() else {
+        return Err(format!("missing subcommand\n\n{HELP}"));
+    };
     match mode.as_str() {
         "--help" | "-h" | "help" => {
             println!("{HELP}");
+            return Ok(0);
+        }
+        "--version" | "-V" => {
+            println!("skiptrace {}", env!("CARGO_PKG_VERSION"));
             return Ok(0);
         }
         "run" => return run_capture(it.collect()),
         "blind-spots" | "--blind-spots" => return blind_spots_report(Args::parse(it)?),
         "extract-rules" => return extract_rules(Args::parse(it)?),
         "observe" | "audit" => (),
-        _ => return Err(HELP.into()),
+        other => return Err(format!("unknown subcommand '{other}'\n\n{HELP}")),
     }
     let mut args = Args::parse_capture(it)?;
+    if args.show_cmd_output {
+        return Err("--show-cmd-output applies only to run".into());
+    }
     if mode == "observe" && args.given(AUDIT_ONLY) {
         return Err("--strict, --require-job, and audit options apply to audit".into());
     }

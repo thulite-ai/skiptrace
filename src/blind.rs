@@ -57,11 +57,115 @@ pub fn blind_spots(repo: &Repository, rules: &Rules) -> Result<BlindSpots> {
 
 /// Percentage with two decimals. It is cut off, not raised, so only full
 /// coverage reads as 100.00.
-fn percent(part: usize, whole: usize) -> String {
+pub(crate) fn percent(part: usize, whole: usize) -> String {
     let hundredths = (part as u128 * 10_000)
         .checked_div(whole as u128)
         .unwrap_or(0);
     format!("{}.{:02}", hundredths / 100, hundredths % 100)
+}
+
+/// Risk tier for ranking blind-spot files:
+/// `0` = build/CI critical (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`,
+///       `build.rs`, `.github/workflows/*`, `.cargo/*`, build scripts/manifests),
+/// `1` = code, assets, tests, and other inputs,
+/// `2` = docs, licenses, and ignore/repo metadata (`LICENSE-*`, `.gitignore`, `*.md`).
+pub(crate) fn blind_spot_priority(path: &str) -> u8 {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    if path.starts_with(".github/workflows/")
+        || path.starts_with(".github/actions/")
+        || path.starts_with(".cargo/")
+        || path.starts_with("scripts/")
+        || matches!(
+            base,
+            "Cargo.toml"
+                | "Cargo.lock"
+                | "build.rs"
+                | "rust-toolchain"
+                | "rust-toolchain.toml"
+                | "rustfmt.toml"
+                | ".rustfmt.toml"
+                | "clippy.toml"
+                | ".clippy.toml"
+                | "action.yml"
+                | "action.yaml"
+                | "Makefile"
+                | "GNUmakefile"
+                | "Justfile"
+                | "justfile"
+                | "CMakeLists.txt"
+                | "meson.build"
+                | "BUILD"
+                | "BUILD.bazel"
+                | "WORKSPACE"
+                | "flake.nix"
+                | "flake.lock"
+                | "default.nix"
+                | "shell.nix"
+                | "Dockerfile"
+                | "Containerfile"
+                | "package.json"
+                | "package-lock.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+                | "tsconfig.json"
+                | "pyproject.toml"
+                | "setup.py"
+                | "setup.cfg"
+                | "poetry.lock"
+                | "uv.lock"
+                | "go.mod"
+                | "go.sum"
+                | "Gemfile"
+                | "Gemfile.lock"
+                | "pom.xml"
+                | "build.gradle"
+                | "build.gradle.kts"
+                | "settings.gradle"
+                | "settings.gradle.kts"
+        )
+        || base.ends_with(".sh")
+        || base.ends_with(".bash")
+        || base.ends_with(".mk")
+        || base.ends_with(".cmake")
+    {
+        return 0;
+    }
+
+    let upper = base.to_ascii_uppercase();
+    if path.starts_with("docs/")
+        || path.starts_with("doc/")
+        || upper.starts_with("LICENSE")
+        || upper.starts_with("README")
+        || upper.starts_with("CHANGELOG")
+        || upper.starts_with("CONTRIBUTING")
+        || upper.starts_with("SECURITY")
+        || upper.starts_with("CODE_OF_CONDUCT")
+        || upper.starts_with("GOVERNANCE")
+        || matches!(
+            upper.as_str(),
+            "COPYING" | "NOTICE" | "AUTHORS" | "PATENTS" | "CODEOWNERS"
+        )
+        || matches!(
+            base,
+            ".gitignore"
+                | ".gitattributes"
+                | ".gitmodules"
+                | ".editorconfig"
+                | ".mailmap"
+                | ".dockerignore"
+                | ".npmignore"
+                | ".prettierignore"
+                | ".eslintignore"
+        )
+        || base.ends_with(".md")
+        || base.ends_with(".markdown")
+        || base.ends_with(".rst")
+        || base.ends_with(".adoc")
+    {
+        return 2;
+    }
+
+    1
 }
 
 impl BlindSpots {
@@ -69,12 +173,21 @@ impl BlindSpots {
         self.files.len()
     }
 
-    /// Tracked files that no job filter selects.
+    /// Tracked files that no job filter selects, ranked with build/CI-critical
+    /// files first and docs/license metadata last.
     pub fn uncovered(&self) -> impl Iterator<Item = &str> {
-        self.files
+        let mut items: Vec<&str> = self
+            .files
             .iter()
             .filter(|(_, row)| !row.contains(&true))
             .map(|(path, _)| path.as_str())
+            .collect();
+        items.sort_by(|a, b| {
+            blind_spot_priority(a)
+                .cmp(&blind_spot_priority(b))
+                .then(a.cmp(b))
+        });
+        items.into_iter()
     }
 
     pub fn blind_count(&self) -> usize {
@@ -136,9 +249,20 @@ impl BlindSpots {
     }
 
     pub fn text(&self) -> String {
+        self.text_styled(false)
+    }
+
+    /// Render the repo-wide blind-spot table, optionally adding subtle ANSI colors for a TTY.
+    pub fn text_styled(&self, color: bool) -> String {
+        let (red, green, bold, dim, reset) = if color {
+            ("\x1b[1;31m", "\x1b[32m", "\x1b[1m", "\x1b[2m", "\x1b[0m")
+        } else {
+            ("", "", "", "", "")
+        };
+        let blind_count = self.blind_count();
+        let lead_tone = if blind_count == 0 { green } else { red };
         let mut out = format!(
-            "blind spots: {} of {} tracked files are selected by 0 CI jobs ({}% covered)\n\n",
-            self.blind_count(),
+            "{lead_tone}blind spots:{reset} {blind_count} of {} tracked files are selected by 0 CI jobs ({}% covered)\n\n",
             self.tracked_files(),
             percent(self.covered_files(), self.tracked_files())
         );
@@ -146,9 +270,13 @@ impl BlindSpots {
             .jobs
             .iter()
             .map(|(job, covered)| {
-                let flag = if *covered == 0 { "COVERS NOTHING" } else { "" };
+                let flag = if *covered == 0 {
+                    format!("{red}COVERS NOTHING{reset}")
+                } else {
+                    String::new()
+                };
                 let share = format!("{}%", percent(*covered, self.tracked_files()));
-                [job.clone(), covered.to_string(), share, flag.into()]
+                [job.clone(), covered.to_string(), share, flag]
             })
             .collect();
         table(&mut out, ["JOB", "FILES", "SHARE", ""], &rows);
@@ -160,7 +288,9 @@ impl BlindSpots {
             .filter(|(blind, _, _)| *blind > 0)
             .collect();
         if dirs.is_empty() {
-            out.push_str("\nevery tracked file is selected by at least one job");
+            out.push_str(&format!(
+                "\n{green}every tracked file is selected by at least one job{reset}"
+            ));
             return out;
         }
         dirs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
@@ -169,15 +299,15 @@ impl BlindSpots {
             .take(TEXT_DIRECTORIES)
             .map(|(blind, path, d)| {
                 let flag = if d.covered_files == 0 {
-                    "ZERO COVERAGE"
+                    format!("{red}ZERO COVERAGE{reset}")
                 } else {
-                    ""
+                    String::new()
                 };
                 [
                     format_path_display(path),
                     blind.to_string(),
                     d.tracked_files.to_string(),
-                    flag.into(),
+                    flag,
                 ]
             })
             .collect();
@@ -185,167 +315,29 @@ impl BlindSpots {
         table(&mut out, ["DIRECTORY", "BLIND", "TRACKED", ""], &rows);
         more(&mut out, dirs.len(), TEXT_DIRECTORIES, "directories");
 
-        out.push_str("\nBLIND SPOTS\n");
+        out.push_str(&format!("\n{bold}BLIND SPOTS{reset}\n"));
         for path in self.uncovered().take(TEXT_FILES) {
-            writeln!(out, "  {}", format_path_display(path)).unwrap();
+            if color && blind_spot_priority(path) == 0 {
+                writeln!(
+                    out,
+                    "  {red}{}{reset} {dim}[build-critical]{reset}",
+                    format_path_display(path)
+                )
+                .unwrap();
+            } else {
+                writeln!(out, "  {}", format_path_display(path)).unwrap();
+            }
         }
-        more(&mut out, self.blind_count(), TEXT_FILES, "files");
+        more(&mut out, blind_count, TEXT_FILES, "files");
         out.truncate(out.trim_end().len());
         out
     }
 
-    /// One dark, self-contained page: no scripts and no external requests.
+    /// One dark, self-contained page styled in the Thulite Vein aesthetic:
+    /// no scripts and no external requests.
     pub fn to_html(&self) -> String {
-        let mut out = String::from(HTML_HEAD);
-        let blind = self.blind_count();
-        write!(
-            out,
-            "<h1>CI blind spots</h1>\n<p class=\"{}\">{blind} of {} tracked files are selected by 0 CI jobs ({}% covered)</p>\n",
-            if blind == 0 { "ok" } else { "blind" },
-            self.tracked_files(),
-            percent(self.covered_files(), self.tracked_files())
-        )
-        .unwrap();
-
-        out.push_str("<h2>Jobs</h2>\n<div class=\"scroll\"><table>\n<thead><tr><th scope=\"col\">Job</th><th scope=\"col\">Files</th><th scope=\"col\">Share</th></tr></thead>\n<tbody>\n");
-        for (job, covered) in &self.jobs {
-            let note = if *covered == 0 {
-                " <b class=\"blind\">covers nothing</b>"
-            } else {
-                ""
-            };
-            writeln!(
-                out,
-                "<tr><th scope=\"row\">{}{note}</th><td>{covered}</td><td>{}%</td></tr>",
-                escape_html(job),
-                percent(*covered, self.tracked_files())
-            )
-            .unwrap();
-        }
-        out.push_str("</tbody></table></div>\n<h2>Directories</h2>\n<div class=\"scroll\"><table>\n<thead><tr><th scope=\"col\">Directory</th><th scope=\"col\">Tracked</th><th scope=\"col\">Blind</th>");
-        let mut heads = String::new();
-        for (job, _) in &self.jobs {
-            write!(heads, "<th scope=\"col\">{}</th>", escape_html(job)).unwrap();
-        }
-        writeln!(out, "{heads}</tr></thead>\n<tbody>").unwrap();
-        for (path, dir) in &self.directories {
-            let missing = dir.tracked_files - dir.covered_files;
-            let (class, note) = if dir.covered_files == 0 {
-                (" class=\"zero\"", " <b class=\"blind\">zero coverage</b>")
-            } else {
-                ("", "")
-            };
-            write!(
-                out,
-                "<tr{class}><th scope=\"row\">{}{note}</th><td>{}</td><td{}>{missing}</td>",
-                escape_html(path),
-                dir.tracked_files,
-                if missing == 0 { "" } else { " class=\"blind\"" },
-            )
-            .unwrap();
-            for n in &dir.per_job {
-                let class = if *n == 0 {
-                    "none"
-                } else if *n == dir.tracked_files {
-                    "full"
-                } else {
-                    "part"
-                };
-                write!(out, "<td class=\"{class}\">{n}</td>").unwrap();
-            }
-            out.push_str("</tr>\n");
-        }
-        out.push_str("</tbody></table></div>\n<h2>Blind spots</h2>\n");
-        if blind == 0 {
-            out.push_str("<p>Every tracked file is selected by at least one job.</p>\n");
-        } else {
-            out.push_str("<ul>\n");
-            for path in self.uncovered() {
-                writeln!(out, "<li>{}</li>", escape_html(path)).unwrap();
-            }
-            out.push_str("</ul>\n");
-        }
-        writeln!(
-            out,
-            "<h2>File matrix</h2>\n<details><summary>All {} tracked files</summary>\n<div class=\"scroll\"><table>\n<thead><tr><th scope=\"col\">File</th>{heads}</tr></thead>\n<tbody>",
-            self.tracked_files()
-        )
-        .unwrap();
-        for (path, row) in &self.files {
-            let class = if row.contains(&true) {
-                ""
-            } else {
-                " class=\"zero\""
-            };
-            write!(
-                out,
-                "<tr{class}><th scope=\"row\">{}</th>",
-                escape_html(path)
-            )
-            .unwrap();
-            for selected in row {
-                out.push_str(if *selected {
-                    "<td class=\"full\">yes</td>"
-                } else {
-                    "<td class=\"none\">-</td>"
-                });
-            }
-            out.push_str("</tr>\n");
-        }
-        out.push_str("</tbody></table></div></details>\n<footer>Coverage here means that a filter selects the file, not that the job reads it. This report never authorizes skipping a job.</footer>\n</main>\n</body>\n</html>\n");
-        out
+        crate::html::render_blind_spots(self)
     }
-}
-
-const HTML_HEAD: &str = r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark">
-<title>CI blind spots</title>
-<style>
-:root{color-scheme:dark;--bg:#0f1214;--line:#2b3238;--text:#e4e8ea;--dim:#98a3aa;--bad:#ff9a8a;--good:#8fd6a8;--zero:#2b1a18}
-body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}
-main{max-width:72rem;margin:0 auto;padding:2rem 1rem}
-h1{font-size:1.6rem;margin:0}
-h2{font-size:1.1rem;margin:2rem 0 .5rem}
-.scroll{overflow-x:auto}
-table{border-collapse:collapse;font-variant-numeric:tabular-nums}
-th,td{border-bottom:1px solid var(--line);padding:.35rem .75rem;text-align:right;white-space:nowrap}
-th:first-child{text-align:left}
-thead th{color:var(--dim);font-weight:600}
-tbody th,li{font:13px/1.5 ui-monospace,monospace}
-li{overflow-wrap:anywhere}
-.zero{background:var(--zero)}
-.blind{color:var(--bad)}
-.ok,.full{color:var(--good)}
-.none{color:var(--dim)}
-summary{cursor:pointer}
-footer{color:var(--dim);margin-top:2rem}
-</style>
-</head>
-<body>
-<main>
-"#;
-
-/// Escape text for HTML element content and quoted attributes. Characters that
-/// could hide or reorder a path are spelled out.
-fn escape_html(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c if json::is_unsafe_display(c) => write!(out, "\\u{:04x}", c as u32).unwrap(),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// Left-align the first column, right-align the numbers, leave the note as is.
@@ -441,5 +433,43 @@ mod tests {
             "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;&amp;&quot;\\u202e\\u000a.rs"
         ));
         assert!(!html.contains("http:") && !html.contains("https:") && !html.contains("src="));
+    }
+
+    #[test]
+    fn blind_spots_ranks_build_critical_files_above_docs_and_licenses() {
+        let m = matrix(
+            &[
+                ".cargo/config.toml",
+                ".github/workflows/ci.yml",
+                ".gitignore",
+                "Cargo.lock",
+                "Cargo.toml",
+                "LICENSE-MIT",
+                "README.md",
+                "assets/banner.txt",
+                "build.rs",
+                "docs/guide.md",
+                "rust-toolchain.toml",
+                "src/lib.rs",
+            ],
+            "check:\n  - 'src/**'\n",
+        );
+        let uncovered: Vec<&str> = m.uncovered().collect();
+        assert_eq!(
+            uncovered,
+            vec![
+                ".cargo/config.toml",
+                ".github/workflows/ci.yml",
+                "Cargo.lock",
+                "Cargo.toml",
+                "build.rs",
+                "rust-toolchain.toml",
+                "assets/banner.txt",
+                ".gitignore",
+                "LICENSE-MIT",
+                "README.md",
+                "docs/guide.md",
+            ]
+        );
     }
 }

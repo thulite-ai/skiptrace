@@ -2,8 +2,9 @@ use crate::Result;
 use std::{
     collections::BTreeSet,
     env, fs,
+    io::Write,
     path::{Component, Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 /// Settings forced on every `git` invocation so untrusted repository config
@@ -28,6 +29,7 @@ const HARDENED_GIT_CONFIG: [&str; 13] = [
 pub struct Repository {
     root: PathBuf,
     tracked: BTreeSet<String>,
+    is_git: bool,
 }
 
 impl Repository {
@@ -51,6 +53,7 @@ impl Repository {
         Ok(Self {
             root,
             tracked: paths,
+            is_git: false,
         })
     }
 
@@ -80,25 +83,83 @@ impl Repository {
     }
 
     pub fn git(root: &Path) -> Result<Self> {
+        let not_git_root = || {
+            format!(
+                "--repo {}: not a git root; pass --manifest FILE",
+                root.display()
+            )
+        };
         let run = |args: &[&str]| -> Result<Vec<u8>> {
             let out = Self::hardened_git_command(root)
                 .args(args)
                 .output()
                 .map_err(|e| e.to_string())?;
             if !out.status.success() {
-                return Err(format!(
-                    "git failed: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                ));
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if stderr.contains("not a git repository") {
+                    return Err(not_git_root());
+                }
+                return Err(format!("git failed: {stderr}"));
             }
             Ok(out.stdout)
         };
         if run(&["rev-parse", "--show-prefix"])? != b"\n" {
-            return Err("--repo must name the checkout root".into());
+            return Err(not_git_root());
         }
         let bytes = run(&["ls-files", "--cached", "-z"])?;
         let data = String::from_utf8(bytes).map_err(|_| "manifest contains a non-UTF-8 path")?;
-        Self::new(root, data.split_terminator('\0').map(str::to_owned))
+        let mut repo = Self::new(root, data.split_terminator('\0').map(str::to_owned))?;
+        repo.is_git = true;
+        Ok(repo)
+    }
+
+    /// Remove paths ignored by `.gitignore` when this repository was loaded from git.
+    /// Keeps ephemeral build-output probes (like `target/debug/deps/libc.so.6`) out of
+    /// ghost diagnostics without touching tracked files or non-git manifest checkouts.
+    pub(crate) fn filter_ignored_ghosts(&self, ghosts: &mut BTreeSet<String>) {
+        if !self.is_git || ghosts.is_empty() {
+            return;
+        }
+        let all: Vec<String> = ghosts.iter().cloned().collect();
+        let mut ignored = BTreeSet::new();
+        // Batch under 16 KiB per invocation so writing stdin never blocks on a full pipe.
+        let mut i = 0;
+        while i < all.len() {
+            let mut batch = Vec::new();
+            while i < all.len() && (batch.is_empty() || batch.len() + all[i].len() < 16_384) {
+                batch.extend_from_slice(all[i].as_bytes());
+                batch.push(0);
+                i += 1;
+            }
+            let Ok(mut child) = Self::hardened_git_command(&self.root)
+                .args(["check-ignore", "-z", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return;
+            };
+            if let Some(mut stdin) = child.stdin.take()
+                && stdin.write_all(&batch).is_err()
+            {
+                let _ = child.wait();
+                return;
+            }
+            let Ok(out) = child.wait_with_output() else {
+                return;
+            };
+            if out.status.success()
+                && let Ok(text) = String::from_utf8(out.stdout)
+            {
+                for path in text.split_terminator('\0') {
+                    ignored.insert(path.to_owned());
+                }
+            }
+        }
+        if !ignored.is_empty() {
+            ghosts.retain(|p| !ignored.contains(p));
+        }
     }
 
     pub(crate) fn is_tracked(&self, name: &str) -> bool {
@@ -131,6 +192,14 @@ impl Repository {
     ) -> Result<PathBuf> {
         let mut links = 0;
         self.walk(&self.root.join(path), follow, seen, &mut links)
+            .map_err(|e| {
+                let raw = path.display().to_string();
+                if e.contains(&raw) {
+                    e
+                } else {
+                    format!("{e} (raw path: {raw})")
+                }
+            })
     }
 
     /// Normalize a failed (`ENOENT`) lookup relative to the repository root without

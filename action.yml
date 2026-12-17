@@ -85,6 +85,14 @@ inputs:
     description: 'Add tracked files that no job filter selects to the report'
     required: false
     default: 'false'
+  show-cmd-output:
+    description: 'Pass traced command stdout through instead of suppressing it by default'
+    required: false
+    default: 'false'
+  html:
+    description: 'Optional file path for self-contained HTML coverage/audit matrix report'
+    required: false
+    default: ''
   evidence:
     description: 'Optional file path for thulite-evidence-v1 JSON output'
     required: false
@@ -94,14 +102,17 @@ inputs:
     required: false
     default: ''
   skiptrace-bin:
-    description: 'Path to skiptrace executable'
+    description: 'Optional path to an existing skiptrace binary (auto-downloads verified release tarball if omitted)'
     required: false
-    default: 'skiptrace'
+    default: ''
 
 outputs:
   exit-code:
     description: 'skiptrace exit code (0=covered, 1=miss, 2=unknown/evidence gap)'
     value: ${{ steps.audit.outputs.exit-code }}
+  html-path:
+    description: 'Path to written HTML coverage/audit matrix report, if requested'
+    value: ${{ steps.audit.outputs.html-path }}
   evidence-path:
     description: 'Path to written thulite-evidence-v1 JSON file, if requested'
     value: ${{ steps.audit.outputs.evidence-path }}
@@ -126,6 +137,7 @@ runs:
         INPUT_DORNY_FILTERS: ${{ inputs.dorny-filters }}
         INPUT_DORNY_QUANTIFIER: ${{ inputs.dorny-quantifier }}
         INPUT_BLIND_SPOTS: ${{ inputs.blind-spots }}
+        INPUT_SHOW_CMD_OUTPUT: ${{ inputs.show-cmd-output }}
         INPUT_SELECTOR_CMD: ${{ inputs.selector-cmd }}
         INPUT_GLOB_DIALECT: ${{ inputs.glob-dialect }}
         INPUT_BASE_RULES: ${{ inputs.base-rules }}
@@ -136,10 +148,92 @@ runs:
         INPUT_FAIL_ON_GHOSTS: ${{ inputs.fail-on-ghosts }}
         INPUT_EXPLAIN: ${{ inputs.explain }}
         INPUT_SUGGEST: ${{ inputs.suggest }}
+        INPUT_HTML: ${{ inputs.html }}
         INPUT_EVIDENCE: ${{ inputs.evidence }}
         INPUT_SARIF: ${{ inputs.sarif }}
       run: |
         set -euo pipefail
+
+        escape_prop() {
+          local s="$1"
+          s="${s//'%'/'%25'}"
+          s="${s//$'\r'/'%0D'}"
+          s="${s//$'\n'/'%0A'}"
+          s="${s//':'/'%3A'}"
+          s="${s//','/'%2C'}"
+          printf '%s' "$s"
+        }
+
+        escape_msg() {
+          local s="$1"
+          s="${s//'%'/'%25'}"
+          s="${s//$'\r'/'%0D'}"
+          s="${s//$'\n'/'%0A'}"
+          printf '%s' "$s"
+        }
+
+        resolve_skiptrace() {
+          if [ -n "$INPUT_BIN" ]; then
+            if [ -x "$INPUT_BIN" ] || command -v "$INPUT_BIN" >/dev/null 2>&1; then
+              printf '%s\n' "$INPUT_BIN"
+              return 0
+            fi
+            if [ "$INPUT_BIN" != "skiptrace" ]; then
+              echo "skiptrace action: skiptrace-bin '$INPUT_BIN' not found or not executable" >&2
+              return 2
+            fi
+          elif command -v skiptrace >/dev/null 2>&1; then
+            command -v skiptrace
+            return 0
+          fi
+
+          local arch target tag repo url tmpdir archive ver
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64|amd64) target="x86_64-unknown-linux-gnu" ;;
+            aarch64|arm64) target="aarch64-unknown-linux-gnu" ;;
+            *) target="" ;;
+          esac
+
+          tag="${GITHUB_ACTION_REF:-}"
+          if [[ ! "$tag" =~ ^v[0-9] ]] && [ -n "${GITHUB_ACTION_PATH:-}" ] && [ -f "${GITHUB_ACTION_PATH}/Cargo.toml" ]; then
+            ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "${GITHUB_ACTION_PATH}/Cargo.toml" | head -n 1)"
+            [ -n "$ver" ] && tag="v${ver}"
+          fi
+          repo="${GITHUB_ACTION_REPOSITORY:-thulite-ai/skiptrace}"
+
+          if [ "$(uname -s)" = "Linux" ] && [ -n "$target" ] && [ -n "$tag" ]; then
+            archive="skiptrace-${tag}-${target}.tar.gz"
+            url="https://github.com/${repo}/releases/download/${tag}"
+            tmpdir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/skiptrace-bin.XXXXXX")"
+            if curl -fsSL "${url}/SHA256SUMS" -o "${tmpdir}/SHA256SUMS" \
+              && curl -fsSL "${url}/${archive}" -o "${tmpdir}/${archive}" \
+              && grep -E "  ${archive}$" "${tmpdir}/SHA256SUMS" > "${tmpdir}/expected.sha256" \
+              && [ -s "${tmpdir}/expected.sha256" ] \
+              && (cd "$tmpdir" && sha256sum -c expected.sha256 --status) \
+              && tar -xzf "${tmpdir}/${archive}" -C "$tmpdir" \
+              && [ -x "${tmpdir}/skiptrace-${tag}-${target}/skiptrace" ]; then
+              printf '%s\n' "${tmpdir}/skiptrace-${tag}-${target}/skiptrace"
+              return 0
+            fi
+            rm -rf "$tmpdir"
+          fi
+
+          if [ -n "${GITHUB_ACTION_PATH:-}" ] && [ -f "${GITHUB_ACTION_PATH}/Cargo.toml" ]; then
+            local target_dir="${RUNNER_TEMP:-/tmp}/skiptrace-target"
+            cargo build --release --locked --offline \
+              --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml" \
+              --target-dir "$target_dir" >&2
+            printf '%s\n' "${target_dir}/release/skiptrace"
+            return 0
+          fi
+
+          echo "skiptrace action: failed to download SHA256SUMS-verified release tarball and could not build from GITHUB_ACTION_PATH" >&2
+          return 2
+        }
+
+        BIN="$(resolve_skiptrace)"
+
         args=()
         if [ -n "$INPUT_OBSERVATIONS" ]; then
           args+=(audit --repo "$INPUT_REPO" --observations "$INPUT_OBSERVATIONS")
@@ -148,7 +242,16 @@ runs:
             echo "skiptrace action: 'job' input is required when 'command' is set" >&2
             exit 2
           fi
+          if ! command -v strace >/dev/null 2>&1; then
+            if command -v apt-get >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+              sudo apt-get update && sudo apt-get install -y strace
+            else
+              echo "skiptrace action: strace not found on PATH" >&2
+              exit 2
+            fi
+          fi
           args+=(run --repo "$INPUT_REPO" --job "$INPUT_JOB")
+          [ "$INPUT_SHOW_CMD_OUTPUT" = "true" ] && args+=(--show-cmd-output)
         else
           echo "skiptrace action: set either 'observations' or 'command'" >&2
           exit 2
@@ -170,6 +273,7 @@ runs:
         [ "$INPUT_FAIL_ON_GHOSTS" = "true" ] && args+=(--fail-on-ghosts)
         [ "$INPUT_EXPLAIN" = "true" ] && args+=(--explain)
         [ "$INPUT_SUGGEST" = "true" ] && args+=(--suggest)
+        [ -n "$INPUT_HTML" ] && args+=(--html "$INPUT_HTML")
         [ -n "$INPUT_EVIDENCE" ] && args+=(--evidence "$INPUT_EVIDENCE")
         [ -n "$INPUT_SARIF" ] && args+=(--sarif "$INPUT_SARIF")
 
@@ -177,12 +281,34 @@ runs:
           args+=(-- sh -c "$INPUT_COMMAND")
         fi
 
+        report_file="$(mktemp "${RUNNER_TEMP:-/tmp}/skiptrace-report.XXXXXX")"
+        trap 'rm -f -- "$report_file"' EXIT
+
         set +e
-        "$INPUT_BIN" "${args[@]}"
-        code=$?
+        "$BIN" "${args[@]}" | tee "$report_file"
+        code="${PIPESTATUS[0]}"
         set -e
 
+        while IFS= read -r line; do
+          if [[ "$line" == MISS:\ job\ * ]]; then
+            rest="${line#MISS: job }"
+            rest="${rest#* opened }"
+            path="${rest%%, but changing *}"
+            printf '::error file=%s,title=skiptrace selector miss::%s\n' \
+              "$(escape_prop "$path")" "$(escape_msg "$line")"
+          elif [[ "$line" == GHOST\ MISS:\ job\ * ]]; then
+            rest="${line#GHOST MISS: job }"
+            rest="${rest#* probed }"
+            path="${rest%% (ENOENT); *}"
+            level="warning"
+            [ "$INPUT_FAIL_ON_GHOSTS" = "true" ] && level="error"
+            printf '::%s file=%s,title=skiptrace ghost probe::%s\n' \
+              "$level" "$(escape_prop "$path")" "$(escape_msg "$line")"
+          fi
+        done < "$report_file"
+
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        echo "html-path=$INPUT_HTML" >> "$GITHUB_OUTPUT"
         echo "evidence-path=$INPUT_EVIDENCE" >> "$GITHUB_OUTPUT"
         echo "sarif-path=$INPUT_SARIF" >> "$GITHUB_OUTPUT"
         exit "$code"

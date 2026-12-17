@@ -234,7 +234,7 @@ fn event_pid(line: &str) -> Result<(u32, &str)> {
 // Install a spawned child at syscall entry: it can log events before the parent's
 // clone return. Other resumed calls are placed at return while preserving their
 // original `[begin, end]` span for shared-state overlap checks.
-fn events(input: &str) -> Result<Vec<Event>> {
+fn events(input: &str) -> Result<(Vec<Event>, Option<String>)> {
     let mut out = Vec::new();
     let mut pending: BTreeMap<u32, (usize, &str)> = BTreeMap::new();
     // A single-process stderr trace has no PID prefix. Mixing formats leaves
@@ -310,11 +310,10 @@ fn events(input: &str) -> Result<Vec<Event>> {
             });
         }
     }
-    if !pending.is_empty() {
-        return Err("unfinished syscall at end of trace".into());
-    }
+    let tail_error =
+        (!pending.is_empty()).then(|| String::from("unfinished syscall at end of trace"));
     out.sort_unstable_by_key(|e| (e.order, e.end));
-    Ok(out)
+    Ok((out, tail_error))
 }
 
 // Split only top-level arguments. Quoted strings, argv, structs and descriptor
@@ -501,6 +500,86 @@ fn names_deleted(path: &Path) -> bool {
     path.as_os_str()
         .as_encoded_bytes()
         .ends_with(DELETED.as_bytes())
+}
+
+/// True when `path` names a process-descriptor magic link such as `/dev/fd/N`,
+/// `/dev/stdin`, `/proc/self/fd/N`, or `/proc/<pid>/fd/N`.
+fn is_proc_fd_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => (),
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::Normal(name) => {
+                let Some(s) = name.to_str() else {
+                    return false;
+                };
+                parts.push(s);
+            }
+            std::path::Component::Prefix(_) => return false,
+        }
+    }
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match parts.as_slice() {
+        ["dev", "stdin" | "stdout" | "stderr"] => true,
+        ["dev", "fd", n] if is_digits(n) => true,
+        ["proc", "self" | "thread-self", "fd", n] if is_digits(n) => true,
+        ["proc", pid, "fd", n] if is_digits(pid) && is_digits(n) => true,
+        _ => false,
+    }
+}
+
+/// True when `strace -y`'s kernel-resolved descriptor annotation identifies a
+/// non-filesystem descriptor (pipe, socket, anon_inode, `/dev/null`, `/dev/pts/...`)
+/// that can never point to a repository file.
+fn is_non_filesystem_annotation(ann: &str) -> bool {
+    ann.starts_with("pipe:[")
+        || ann.starts_with("socket:[")
+        || ann.starts_with("anon_inode:")
+        || matches!(ann, "/dev/null" | "/dev/zero" | "/dev/tty")
+        || ann.starts_with("/dev/pts/")
+}
+
+fn fd_annotation(fd: &str) -> Option<&str> {
+    let (_, rest) = fd.split_once('<')?;
+    rest.strip_suffix('>')
+        .or_else(|| rest.strip_suffix(">(deleted)"))
+}
+
+fn format_resolve_error(err: &str, raw_path: &Path, annotation: Option<&str>) -> String {
+    let mut msg = err.to_owned();
+    let raw = raw_path.display().to_string();
+    if !msg.contains(&raw) {
+        msg.push_str(&format!(" (raw path: {raw})"));
+    }
+    match annotation {
+        Some(ann) => msg.push_str(&format!(" [resolved: <{ann}>]")),
+        None => msg.push_str(" [resolved: none]"),
+    }
+    msg
+}
+
+/// Collapse redundant parent directory ghost probes whenever a deeper child
+/// probe under that directory is already present (e.g. `.cargo` is dropped
+/// when `.cargo/config.toml` is present).
+pub(crate) fn collapse_ghost_prefixes(ghosts: &mut BTreeSet<String>) {
+    if ghosts.len() <= 1 {
+        return;
+    }
+    let mut parents: BTreeSet<String> = BTreeSet::new();
+    for path in ghosts.iter() {
+        for (idx, _) in path.match_indices('/') {
+            parents.insert(path[..idx].to_owned());
+        }
+    }
+    if !parents.is_empty() {
+        ghosts.retain(|p| !parents.contains(p));
+    }
 }
 
 /// Replace every quoted string by `""` so that payload bytes chosen by a peer
@@ -740,7 +819,9 @@ impl Import<'_> {
         if let Some(fd) = args.first().filter(|fd| fd.starts_with("AT_FDCWD<"))
             && let Some(observed) = annotated_path(fd)?
         {
-            proc.cwd.borrow().check_observed(&observed, begin)?;
+            if !proc.cwd.borrow().ambiguous {
+                proc.cwd.borrow().check_observed(&observed, begin)?;
+            }
             self.saw_checkout |= observed.starts_with(self.repo.root());
         }
         if failed_result(ret)? {
@@ -807,16 +888,13 @@ impl Import<'_> {
                         .copied()
                         .unwrap_or("")
                 };
-                if matches!(name, "clone" | "clone3")
+                let unsupported = matches!(name, "clone" | "clone3")
                     && (!arglist.contains("flags=")
                         || arglist.contains("flags=0x")
                         || arglist.contains("CLONE_NEW")
-                        || arglist.contains("CLONE_UNTRACED"))
-                {
-                    return Err("unsupported clone flags or namespace".into());
-                }
+                        || arglist.contains("CLONE_UNTRACED"));
                 let child = Process {
-                    cwd: if arglist.contains("CLONE_FS") {
+                    cwd: if !unsupported && arglist.contains("CLONE_FS") {
                         proc.cwd.borrow_mut().shared = true;
                         Rc::clone(&proc.cwd)
                     } else {
@@ -825,10 +903,10 @@ impl Import<'_> {
                         cloned.last_mutation_end = None;
                         cloned.last_unannotated_read_end = None;
                         cloned.prior_paths.clear();
-                        cloned.ambiguous = false;
+                        cloned.ambiguous = unsupported;
                         Rc::new(RefCell::new(cloned))
                     },
-                    fds: if arglist.contains("CLONE_FILES") {
+                    fds: if !unsupported && arglist.contains("CLONE_FILES") {
                         proc.fds.borrow_mut().shared = true;
                         Rc::clone(&proc.fds)
                     } else {
@@ -846,32 +924,71 @@ impl Import<'_> {
                 if child_pid == 0 || self.processes.insert(child_pid, child).is_some() {
                     return Err("duplicate or invalid child PID".into());
                 }
+                if unsupported {
+                    return Err("unsupported clone flags or namespace".into());
+                }
             }
             "chdir" | "fchdir" => {
-                let p = if name == "chdir" {
-                    let raw = PathBuf::from(pathname(arg(0)?)?);
-                    if raw.is_absolute() {
-                        self.saw_checkout |= raw.starts_with(self.repo.root());
-                        raw
+                let chdir_res: Result<()> = (|| {
+                    let (p, ann) = if name == "chdir" {
+                        let raw = PathBuf::from(pathname(arg(0)?)?);
+                        let full = if raw.is_absolute() {
+                            self.saw_checkout |= raw.starts_with(self.repo.root());
+                            raw
+                        } else {
+                            proc.cwd.borrow().read_for_chdir(begin)?.join(raw)
+                        };
+                        (full, None)
                     } else {
-                        proc.cwd.borrow().read_for_chdir(begin)?.join(raw)
-                    }
-                } else {
-                    proc.base(arg(0)?, begin, end)?
-                };
-                let resolved = self.repo.resolve(&p, true, self.seen)?;
-                proc.cwd.borrow_mut().mutate(resolved, begin, end)?;
+                        let fd = arg(0)?;
+                        (proc.base(fd, begin, end)?, fd_annotation(fd))
+                    };
+                    let resolved = self
+                        .repo
+                        .resolve(&p, true, self.seen)
+                        .map_err(|e| format_resolve_error(&e, &p, ann))?;
+                    proc.cwd.borrow_mut().mutate(resolved, begin, end)?;
+                    Ok(())
+                })();
+                if let Err(e) = chdir_res {
+                    proc.cwd.borrow_mut().ambiguous = true;
+                    return Err(e);
+                }
             }
             "open" | "openat" | "openat2" => {
                 let offset = usize::from(name != "open");
-                let path = input_path(if offset == 1 { arg(0)? } else { at }, arg(offset)?)?;
+                let drop_fd = |proc: &Process| {
+                    let mut fds = proc.fds.borrow_mut();
+                    let _ = fds.note_mutation(result, begin, end, true);
+                    fds.entries.remove(&result);
+                };
+                let path = match input_path(if offset == 1 { arg(0)? } else { at }, arg(offset)?) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        drop_fd(proc);
+                        return Err(e);
+                    }
+                };
                 let flags = arg(offset + 1)?;
                 if name == "openat2"
                     && (!flags.contains("resolve=0}") || flags.contains("RESOLVE_"))
                 {
-                    return Err("unsupported openat2 resolution".into());
+                    drop_fd(proc);
+                    return Err(format_resolve_error(
+                        "unsupported openat2 resolution",
+                        &path,
+                        annotation,
+                    ));
                 }
                 if flags.contains("O_WRONLY") || flags.contains("O_TMPFILE") {
+                    let mut fds = proc.fds.borrow_mut();
+                    fds.note_mutation(result, begin, end, true)?;
+                    fds.entries.remove(&result);
+                } else if is_proc_fd_path(&path)
+                    && annotation.is_some_and(is_non_filesystem_annotation)
+                {
+                    // Non-filesystem descriptors opened via /dev/fd/N or /proc/*/fd/N
+                    // (e.g., rustc's jobserver pipes) cannot name repository files.
                     let mut fds = proc.fds.borrow_mut();
                     fds.note_mutation(result, begin, end, true)?;
                     fds.entries.remove(&result);
@@ -880,13 +997,32 @@ impl Import<'_> {
                         .iter()
                         .any(|f| flags.contains(f))
                     {
-                        return Err("unknown open access flags".into());
+                        drop_fd(proc);
+                        return Err(format_resolve_error(
+                            "unknown open access flags",
+                            &path,
+                            annotation,
+                        ));
                     }
                     let physical =
-                        self.repo
-                            .resolve(&path, !flags.contains("O_NOFOLLOW"), self.seen)?;
+                        match self
+                            .repo
+                            .resolve(&path, !flags.contains("O_NOFOLLOW"), self.seen)
+                        {
+                            Ok(p) => p,
+                            Err(e) => {
+                                drop_fd(proc);
+                                return Err(format_resolve_error(&e, &path, annotation));
+                            }
+                        };
                     if let Some(raw) = annotation.filter(|p| p.starts_with('/')) {
-                        let decoded = decode_path(raw)?;
+                        let decoded = match decode_path(raw) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                drop_fd(proc);
+                                return Err(format_resolve_error(&e, &path, annotation));
+                            }
+                        };
                         let observed = PathBuf::from(&decoded);
                         let deleted_untracked = decoded
                             .strip_suffix(" (deleted)")
@@ -905,10 +1041,12 @@ impl Import<'_> {
                                 || observed.starts_with(self.repo.root()))
                             && observed != physical
                         {
+                            drop_fd(proc);
                             return Err(format!(
-                                "trace opened {}, expected {} (check --repo and --cwd)",
+                                "trace opened {}, expected {} (raw path: {}, check --repo and --cwd)",
                                 observed.display(),
-                                physical.display()
+                                physical.display(),
+                                path.display()
                             ));
                         }
                     }
@@ -926,14 +1064,27 @@ impl Import<'_> {
             "stat" | "stat64" | "lstat" | "lstat64" | "access" | "readlink" | "execve"
             | "statfs" => {
                 let path = input_path(at, arg(0)?)?;
-                self.repo.resolve(
-                    &path,
-                    !matches!(name, "lstat" | "lstat64" | "readlink"),
-                    self.seen,
-                )?;
+                if name == "readlink"
+                    && is_proc_fd_path(&path)
+                    && args
+                        .get(1)
+                        .and_then(|s| pathname(s).ok())
+                        .is_some_and(|t| is_non_filesystem_annotation(&t))
+                {
+                    return Ok(());
+                }
+                let res = self
+                    .repo
+                    .resolve(
+                        &path,
+                        !matches!(name, "lstat" | "lstat64" | "readlink"),
+                        self.seen,
+                    )
+                    .map_err(|e| format_resolve_error(&e, &path, None));
                 if name == "execve" {
                     proc.exec();
                 }
+                res?;
             }
             "newfstatat" | "fstatat64" | "faccessat" | "faccessat2" | "statx" | "readlinkat"
             | "execveat" => {
@@ -947,20 +1098,33 @@ impl Import<'_> {
                     return Ok(());
                 }
                 let path = input_path(fd, arg(1)?)?;
+                if name == "readlinkat"
+                    && is_proc_fd_path(&path)
+                    && args
+                        .get(2)
+                        .and_then(|s| pathname(s).ok())
+                        .is_some_and(|t| is_non_filesystem_annotation(&t))
+                {
+                    return Ok(());
+                }
                 let flags = match name {
                     "statx" => arg(2)?,
                     "newfstatat" | "fstatat64" | "faccessat2" => arg(3)?,
                     "execveat" => arg(4)?,
                     _ => "",
                 };
-                self.repo.resolve(
-                    &path,
-                    name != "readlinkat" && !flags.contains("AT_SYMLINK_NOFOLLOW"),
-                    self.seen,
-                )?;
+                let res = self
+                    .repo
+                    .resolve(
+                        &path,
+                        name != "readlinkat" && !flags.contains("AT_SYMLINK_NOFOLLOW"),
+                        self.seen,
+                    )
+                    .map_err(|e| format_resolve_error(&e, &path, fd_annotation(fd)));
                 if name == "execveat" {
                     proc.exec();
                 }
+                res?;
             }
             "close" => {
                 let fd_num = descriptor_number(arg(0)?)?;
@@ -1040,7 +1204,9 @@ impl Import<'_> {
             }
             "getcwd" => {
                 let observed = PathBuf::from(pathname(arg(0)?)?);
-                proc.cwd.borrow().check_observed(&observed, begin)?;
+                if !proc.cwd.borrow().ambiguous {
+                    proc.cwd.borrow().check_observed(&observed, begin)?;
+                }
                 self.saw_checkout |= observed.starts_with(self.repo.root());
             }
             "wait4" | "waitid" => (),
@@ -1078,8 +1244,17 @@ pub fn import_with_options(
     let mut paths = BTreeSet::new();
     let mut ghost_paths = BTreeSet::new();
     let mut root_exit_code = None;
-    let parsed = (|| {
-        let events = events(input)?;
+    let mut first_error: Option<String> = None;
+    let mut record_error = |err: String| {
+        if first_error.is_none() {
+            first_error = Some(err);
+        }
+    };
+    let setup: Result<()> = (|| {
+        let (events, tail_error) = events(input)?;
+        if let Some(err) = tail_error {
+            record_error(err);
+        }
         let first = events.first().ok_or("empty trace")?;
         if !first.body.starts_with("execve(") && !first.body.starts_with("execveat(") {
             return Err("trace must start at exec".into());
@@ -1106,23 +1281,28 @@ pub fn import_with_options(
             saw_checkout: false,
         };
         for event in events {
-            state
-                .call(event.pid, event.begin, event.end, &event.body)
-                .map_err(|e| format!("line {} (PID {}): {e}", event.end + 1, event.pid))?;
+            if let Err(e) = state.call(event.pid, event.begin, event.end, &event.body) {
+                record_error(format!("line {} (PID {}): {e}", event.end + 1, event.pid));
+            }
         }
         if !state.processes.is_empty() {
-            return Err("trace ended before every PID exited".into());
+            record_error("trace ended before every PID exited".into());
         }
         if state.seen.is_empty() && !state.saw_checkout {
-            return Err("no capture path confirms the checkout (check --repo and --cwd)".into());
+            record_error("no capture path confirms the checkout (check --repo and --cwd)".into());
         }
         Ok(())
     })();
+    if let Err(e) = setup {
+        record_error(e);
+    }
+    collapse_ghost_prefixes(&mut ghost_paths);
+    repo.filter_ignored_ghosts(&mut ghost_paths);
     Capture {
         paths,
         ghost_paths,
         root_exit_code,
-        error: parsed.err(),
+        error: first_error,
     }
 }
 
@@ -1466,5 +1646,92 @@ mod tests {
         let (args, result) = arguments_and_result(r#"3</file) = -1 EIO (error)>) = 0"#).unwrap();
         assert_eq!(args, ["3</file) = -1 EIO (error)>"]);
         assert_eq!(result, "0");
+    }
+
+    #[test]
+    fn proc_fd_non_filesystem_annotations_are_ignored_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("skiptrace-devfd-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(tmp.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let repo = Repository::new(&tmp, ["src/lib.rs".into()]).unwrap();
+        let root = repo.root().display();
+        let stream = format!(
+            r#"100 execve("/usr/bin/rustc", ["rustc"], 0x0) = 0
+100 openat(AT_FDCWD<{root}>, "/dev/fd/3", O_RDONLY|O_CLOEXEC) = 4<pipe:[190694145]>
+100 openat(AT_FDCWD<{root}>, "/dev/fd/6", O_WRONLY|O_CLOEXEC) = 7<pipe:[190694145]>
+100 openat(AT_FDCWD<{root}>, "/proc/self/fd/5", O_RDONLY) = 8<socket:[99999]>
+100 openat(AT_FDCWD<{root}>, "/proc/100/fd/9", O_RDONLY) = 10<anon_inode:[eventfd]>
+100 openat(AT_FDCWD<{root}>, "/dev/fd/0", O_RDONLY) = 11</dev/null>
+100 openat(AT_FDCWD<{root}>, "/dev/fd/1", O_RDWR) = 12</dev/pts/3>
+100 openat(AT_FDCWD<{root}>, "/dev/stdin", O_RDONLY) = 13<pipe:[55555]>
+100 readlink("/dev/fd/3", "pipe:[190694145]", 256) = 16
+100 openat(AT_FDCWD<{root}>, "src/lib.rs", O_RDONLY|O_CLOEXEC) = 14<{root}/src/lib.rs>
+100 +++ exited with 0 +++
+"#
+        );
+        let cap = import(&repo, Path::new("."), &stream);
+        std::fs::remove_dir_all(&tmp).ok();
+        assert_eq!(cap.error, None);
+        assert!(cap.paths.contains("src/lib.rs"));
+    }
+
+    #[test]
+    fn unknown_syscall_error_keeps_subsequent_reads_and_reports_raw_and_annotation() {
+        let tmp = std::env::temp_dir().join(format!("skiptrace-keepreads-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(tmp.join("src/lib.rs"), "mod util;\n").unwrap();
+        std::fs::write(tmp.join("src/util.rs"), "pub fn f() {}\n").unwrap();
+        let repo = Repository::new(&tmp, ["src/lib.rs".into(), "src/util.rs".into()]).unwrap();
+        let root = repo.root().display();
+        let stream = format!(
+            r#"100 execve("/usr/bin/rustc", ["rustc"], 0x0) = 0
+100 openat(AT_FDCWD<{root}>, "/dev/fd/3", O_RDONLY|O_CLOEXEC) = 4<{root}/secret.rs>
+100 clone3({{flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_THREAD}} => {{parent_tid=[101]}}, 88) = 101
+101 openat(AT_FDCWD<{root}>, "src/lib.rs", O_RDONLY|O_CLOEXEC) = 9<{root}/src/lib.rs>
+100 openat(AT_FDCWD<{root}>, "src/util.rs", O_RDONLY|O_CLOEXEC) = 10<{root}/src/util.rs>
+101 +++ exited with 0 +++
+100 +++ exited with 0 +++
+"#
+        );
+        let cap = import(&repo, Path::new("."), &stream);
+        std::fs::remove_dir_all(&tmp).ok();
+        let err = cap
+            .error
+            .expect("filesystem /dev/fd must still fail closed");
+        assert!(err.contains("/dev/fd/3"), "{err}");
+        assert!(err.contains(&format!("<{root}/secret.rs>")), "{err}");
+        assert!(
+            cap.paths.contains("src/lib.rs") && cap.paths.contains("src/util.rs"),
+            "subsequent reads dropped: {:?}",
+            cap.paths
+        );
+    }
+
+    #[test]
+    fn ghost_prefix_chains_collapse_parent_directories() {
+        let mut set: BTreeSet<String> = [
+            ".cargo",
+            ".cargo/config",
+            ".cargo/config.toml",
+            "a",
+            "a/b",
+            "a/b/c.rs",
+            "benches",
+            "build.rs",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        collapse_ghost_prefixes(&mut set);
+        assert_eq!(
+            set.into_iter().collect::<Vec<_>>(),
+            vec![
+                ".cargo/config",
+                ".cargo/config.toml",
+                "a/b/c.rs",
+                "benches",
+                "build.rs",
+            ]
+        );
     }
 }

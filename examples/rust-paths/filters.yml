@@ -1,0 +1,9 @@
+check:
+  - 'src/**'
+test:
+  - 'src/**'
+  - 'tests/**'
+docs:
+  - 'docs/**'
+bench:
+  - 'benches/**'

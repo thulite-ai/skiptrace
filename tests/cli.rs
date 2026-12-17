@@ -1491,22 +1491,57 @@ fn live_command_output_is_visible_and_kept_off_reports() {
         (check(out, 0), err)
     };
 
-    // JSONL on stdout: the command's stdout moves to stderr.
+    // By default, command stdout is suppressed while stderr stays visible so
+    // reports and JSONL own the terminal cleanly.
     let (out, err) = both(&[]);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(
+        out.starts_with('{') && out.trim_end().ends_with('}'),
+        "{out}"
+    );
+    assert_eq!(err, "problem\n");
+
+    let (out, err) = both(&["--rules", "rules", "--json", "--out", "runs"]);
+    assert!(
+        out.starts_with('{') && out.trim_end().ends_with('}'),
+        "{out}"
+    );
+    assert_eq!(err, "problem\n");
+
+    // On nonzero exit without --show-cmd-output, a tail of command stdout is printed to stderr.
+    let failed = live_run(
+        &f,
+        &["--rules", "rules"],
+        &["sh", "-c", "cat assets/index; echo fail-detail; exit 1"],
+    )
+    .output()
+    .unwrap();
+    let failed_err = String::from_utf8(failed.stderr.clone()).unwrap();
+    assert!(failed_err.contains("fail-detail"), "{failed_err}");
+    check(failed, 2);
+
+    // With --show-cmd-output, command stdout moves to stderr when skiptrace
+    // writes a report or JSONL to stdout, and stays on stdout for --out-only captures.
+    let (out, err) = both(&["--show-cmd-output"]);
     assert_eq!(out.lines().count(), 1, "{out}");
     assert!(out.starts_with('{') && !out.contains("indexproblem"));
     assert_eq!(err, "indexproblem\n");
 
-    // A report on stdout: the same, with or without --out.
-    let (out, err) = both(&["--rules", "rules", "--json", "--out", "runs"]);
+    let (out, err) = both(&[
+        "--show-cmd-output",
+        "--rules",
+        "rules",
+        "--json",
+        "--out",
+        "runs",
+    ]);
     assert!(
         out.starts_with('{') && out.trim_end().ends_with('}'),
         "{out}"
     );
     assert_eq!(err, "indexproblem\n");
 
-    // Capture to a file: stdout belongs to the command.
-    let (out, err) = both(&["--out", "runs"]);
+    let (out, err) = both(&["--show-cmd-output", "--out", "runs"]);
     assert_eq!((out.as_str(), err.as_str()), ("index", "problem\n"));
     assert!(
         fs::read_to_string(f.0.join("runs"))
@@ -1524,9 +1559,10 @@ fn live_command_output_streams_in_constant_memory() {
 
     let f = Fixture::new();
     f.git_track("assets");
+    // 1) --show-cmd-output streams directly without buffering in memory.
     // `cat` holds the command open until the test closes stdin.
     let script = format!("cat assets/index >/dev/null; head -c {SIZE} /dev/zero; cat >/dev/null");
-    let mut child = live_run(&f, &[], &["sh", "-c", &script])
+    let mut child = live_run(&f, &["--show-cmd-output"], &["sh", "-c", &script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1555,6 +1591,18 @@ fn live_command_output_streams_in_constant_memory() {
     let (copied, _stream) = received.expect("output did not arrive while the command ran");
     assert_eq!(copied.unwrap(), SIZE);
     assert!(peak_kib < 24 << 10, "peak resident set was {peak_kib} KiB");
+    assert!(check(out, 0).contains(r#""trace_complete":true"#));
+
+    // 2) Default suppressed mode drains 48 MiB with a bounded 4 KiB tail buffer.
+    let script_default = format!("cat assets/index >/dev/null; head -c {SIZE} /dev/zero");
+    let out = live_run(&f, &[], &["sh", "-c", &script_default])
+        .output()
+        .unwrap();
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(check(out, 0).contains(r#""trace_complete":true"#));
 }
 
@@ -2001,4 +2049,259 @@ fn git_inspection_blocks_core_fsmonitor_trap() {
         !marker.exists(),
         "core.fsmonitor trap executed during skiptrace blind-spots"
     );
+}
+
+#[test]
+fn cli_version_help_unknown_subcommand_and_not_git_root_errors() {
+    for flag in ["--version", "-V"] {
+        let out = check(Command::new(BIN).arg(flag).output().unwrap(), 0);
+        assert_eq!(
+            out.trim(),
+            format!("skiptrace {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    let help = check(Command::new(BIN).arg("--help").output().unwrap(), 0);
+    assert!(help.starts_with("skiptrace — "), "{help}");
+    assert!(help.contains("Example:\n  skiptrace run "), "{help}");
+    assert!(help.contains("Exit codes:"), "{help}");
+
+    let bogus = Command::new(BIN).arg("bogus-cmd").output().unwrap();
+    assert_eq!(bogus.status.code(), Some(2));
+    let bogus_err = String::from_utf8(bogus.stderr).unwrap();
+    assert!(
+        bogus_err.starts_with("skiptrace: unknown subcommand 'bogus-cmd'\n"),
+        "{bogus_err}"
+    );
+    assert!(bogus_err.contains("Usage:"), "{bogus_err}");
+
+    // Non-git directory and subdirectory of a git repo both point users to --manifest.
+    let f = Fixture::new();
+    let non_git = Command::new(BIN)
+        .current_dir(&f.0)
+        .args(["blind-spots", "--repo", ".", "--rules", "rules"])
+        .output()
+        .unwrap();
+    assert_eq!(non_git.status.code(), Some(2));
+    let err = String::from_utf8(non_git.stderr).unwrap();
+    assert!(
+        err.contains("not a git root; pass --manifest FILE"),
+        "{err}"
+    );
+
+    let subdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/quick-demo");
+    let sub_out = Command::new(BIN)
+        .args([
+            "blind-spots",
+            "--repo",
+            subdir.to_str().unwrap(),
+            "--rules",
+            subdir.join("filters.yml").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(sub_out.status.code(), Some(2));
+    let sub_err = String::from_utf8(sub_out.stderr).unwrap();
+    assert!(
+        sub_err.contains("not a git root; pass --manifest FILE"),
+        "{sub_err}"
+    );
+}
+
+#[test]
+fn audit_html_renders_vein_matrix_escapes_paths_and_suppresses_incomplete_suggest() {
+    let f = Fixture::new();
+    let hostile = "assets/<script>alert(1)</script>.font";
+    f.write("Cargo.toml", "[package]\n");
+    f.write("tracked", &format!("Cargo.toml\nassets/index\n{hostile}\n"));
+    f.write(
+        "rules",
+        "build:\n  - 'assets/index'\ndocs:\n  - 'docs/**'\n",
+    );
+    f.write(
+        "runs",
+        &format!(
+            r#"{{"revision":"v2","job_id":"build","feature_set":[],"observed_paths":["Cargo.toml","assets/index","{hostile}"],"ghost_paths":[".cargo",".cargo/config.toml","build.rs","benches"],"trace_complete":true}}"#
+        ),
+    );
+    let out = check(
+        f.cmd("audit")
+            .args([
+                "--observations",
+                "runs",
+                "--rules",
+                "rules",
+                "--explain",
+                "--suggest",
+                "--ghosts",
+                "--html",
+                "audit.html",
+                "--evidence",
+                "ev.json",
+            ])
+            .output()
+            .unwrap(),
+        1,
+    );
+    assert!(out.contains("MISS: job build opened Cargo.toml"), "{out}");
+    assert!(
+        out.contains("Before: 2 misses -> After: 0 misses (ghosts still uncovered: 3)"),
+        "{out}"
+    );
+    let html = fs::read_to_string(f.0.join("audit.html")).unwrap();
+    for needle in [
+        "--bg:#000000;",
+        r#"<svg class="sky""#,
+        r#"viewBox="0 0 544 142""#,
+        "#ff2e88",
+        "SKIPTRACE",
+        "READ BUT NOT SELECTED",
+        "GHOST",
+        "Cargo.toml",
+        "assets/&lt;script&gt;alert(1)&lt;/script&gt;.font",
+    ] {
+        assert!(html.contains(needle), "missing {needle}");
+    }
+    assert!(!html.contains("<script") && !html.contains("://") && !html.contains("src="));
+    assert_eq!(
+        json_eval(&f.0.join("ev.json"), "[s['role'] for s in d['subjects']]"),
+        "['html_report', 'manifest', 'observations', 'rules']"
+    );
+
+    // Incomplete trace with --suggest and --html must exit 2 and suppress suggestions.
+    f.write(
+        "runs",
+        r#"{"revision":"v2","job_id":"build","feature_set":[],"observed_paths":["Cargo.toml"],"trace_complete":false}"#,
+    );
+    let partial = check(
+        f.cmd("audit")
+            .args([
+                "--observations",
+                "runs",
+                "--rules",
+                "rules",
+                "--suggest",
+                "--html",
+                "partial.html",
+            ])
+            .output()
+            .unwrap(),
+        2,
+    );
+    assert!(partial.contains("suggestion suppressed:"), "{partial}");
+    assert!(!partial.contains("After: 0 misses"), "{partial}");
+    let partial_html = fs::read_to_string(f.0.join("partial.html")).unwrap();
+    assert!(partial_html.contains("SUPPRESSED"));
+    assert!(!partial_html.contains("After: 0 misses"));
+}
+
+#[test]
+fn unfiltered_workflow_reports_full_coverage_in_cli() {
+    let repo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ci_yml = repo_dir.join(".github/workflows/ci.yml");
+    let out = check(
+        Command::new(BIN)
+            .args([
+                "blind-spots",
+                "--repo",
+                repo_dir.to_str().unwrap(),
+                "--github-workflow",
+                ci_yml.to_str().unwrap(),
+                "--fail-on-blind-spots",
+            ])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(out.contains("100.00% covered"), "{out}");
+    assert!(
+        out.contains("every tracked file is selected by at least one job"),
+        "{out}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_skiptrace_run_real_cargo_check_on_rust_paths_example() {
+    let f = Fixture::new();
+    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/rust-paths");
+    let target_dir = f.0.join("cargo-target");
+    let audit_html = f.0.join("audit.html");
+    let blind_html = f.0.join("blind.html");
+
+    let blind_out = check(
+        Command::new(BIN)
+            .args([
+                "blind-spots",
+                "--repo",
+                example.to_str().unwrap(),
+                "--manifest",
+                example.join("manifest.txt").to_str().unwrap(),
+                "--rules",
+                example.join("filters.yml").to_str().unwrap(),
+                "--html",
+                blind_html.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let idx_cargo = blind_out.find("  Cargo.toml\n").unwrap();
+    let idx_readme = blind_out.find("  README.md").unwrap();
+    assert!(
+        idx_cargo < idx_readme,
+        "Cargo.toml must rank above README.md:\n{blind_out}"
+    );
+
+    let run_out = check(
+        Command::new(BIN)
+            .args([
+                "run",
+                "--repo",
+                example.to_str().unwrap(),
+                "--manifest",
+                example.join("manifest.txt").to_str().unwrap(),
+                "--job",
+                "check",
+                "--rules",
+                example.join("filters.yml").to_str().unwrap(),
+                "--explain",
+                "--suggest",
+                "--ghosts",
+                "--html",
+                audit_html.to_str().unwrap(),
+                "--",
+                "cargo",
+                "check",
+                "--offline",
+                "--locked",
+                "--target-dir",
+                target_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap(),
+        1,
+    );
+    for expected in [
+        "MISS: job check opened Cargo.toml",
+        "MISS: job check opened Cargo.lock",
+        "MISS: job check opened assets/banner.txt",
+        "GHOST MISS: job check probed build.rs (ENOENT); creating this file would NOT trigger job check",
+        "GHOST MISS: job check probed .cargo/config.toml (ENOENT); creating this file would NOT trigger job check",
+        "Before: 3 misses -> After: 0 misses (ghosts still uncovered:",
+        "optional ghost rules",
+        "- '.cargo/**'",
+        "- 'build.rs'",
+        "checked 5 paths, covered 2, misses 3, unknown traces 0, absent 0, incomplete 0",
+    ] {
+        assert!(run_out.contains(expected), "missing {expected}\n{run_out}");
+    }
+    assert!(!run_out.contains("probed .cargo (ENOENT)"), "{run_out}");
+
+    let html = fs::read_to_string(&audit_html).unwrap();
+    assert!(html.contains("READ BUT NOT SELECTED"));
+    assert!(html.contains("assets/banner.txt"));
+    assert!(html.contains("GHOST"));
+    assert!(html.contains(r#"viewBox="0 0 544 142""#));
+    assert!(!html.contains("<script") && !html.contains("://"));
 }

@@ -34,6 +34,7 @@ impl WorkflowEvent {
 #[derive(Default)]
 struct EventFilter {
     seen: bool,
+    event_line: Option<usize>,
     paths_line: Option<usize>,
     paths: Option<Vec<(usize, String)>>,
     paths_ignore_line: Option<usize>,
@@ -418,9 +419,10 @@ struct OpenList {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LastKey {
     None,
-    /// `paths: [...]`, which nothing may continue on later lines.
-    InlinePaths,
-    Other,
+    /// `paths: [...]` or `branches: [...]`, which nothing may continue on later lines.
+    Inline,
+    /// A non-path key with a block list (e.g. `branches:` followed by `- main`).
+    OtherBlock,
 }
 
 /// Extract static `on.push` / `on.pull_request` `paths` or `paths-ignore`
@@ -535,14 +537,18 @@ pub fn extract_github_workflow(
                         // e.g. `on: push` or `on: [push, pull_request]` carries no path filters.
                         if val == "push" {
                             push.seen = true;
+                            push.event_line = Some(line_no);
                         } else if val == "pull_request" {
                             pull_request.seen = true;
+                            pull_request.event_line = Some(line_no);
                         } else if val.starts_with('[') {
                             for (_, ev) in parse_flow_list(val, line_no)? {
                                 if ev == "push" {
                                     push.seen = true;
+                                    push.event_line = Some(line_no);
                                 } else if ev == "pull_request" {
                                     pull_request.seen = true;
+                                    pull_request.event_line = Some(line_no);
                                 }
                             }
                         }
@@ -631,6 +637,7 @@ pub fn extract_github_workflow(
                             return Err(format!("duplicate 'on.{key}' at line {line_no}"));
                         }
                         target.seen = true;
+                        target.event_line = Some(line_no);
                     }
                     continue;
                 }
@@ -680,8 +687,10 @@ pub fn extract_github_workflow(
                     ));
                 }
                 if indent > key_indent || is_item {
-                    // The value of a key that does not filter by path.
-                    if last_key != LastKey::Other {
+                    // The value of a non-path trigger key (`branches:`, `tags:`, `types:`)
+                    // must be a block sequence of `- ` items. Any other indented content
+                    // (such as a misindented `paths:` key) fails closed.
+                    if last_key != LastKey::OtherBlock || !is_item {
                         return Err(format!(
                             "unexpected content inside workflow trigger at line {line_no}"
                         ));
@@ -707,7 +716,11 @@ pub fn extract_github_workflow(
                         &mut target.paths_ignore_line,
                     ),
                     _ => {
-                        last_key = LastKey::Other;
+                        last_key = if val.is_empty() {
+                            LastKey::OtherBlock
+                        } else {
+                            LastKey::Inline
+                        };
                         continue;
                     }
                 };
@@ -715,7 +728,7 @@ pub fn extract_github_workflow(
                     return Err(format!("duplicate '{key}' key at line {line_no}"));
                 }
                 *slot_line = Some(line_no);
-                last_key = LastKey::InlinePaths;
+                last_key = LastKey::Inline;
                 if val.is_empty() {
                     *slot = Some(Vec::new());
                     active_list = Some(OpenList {
@@ -836,29 +849,40 @@ pub fn extract_github_workflow(
 
     let push_rules = push.compile(dialect)?;
     let pr_rules = pull_request.compile(dialect)?;
+    let unfiltered = |line: Option<usize>| -> Result<Vec<RuleEntry>> {
+        Ok(vec![Rules::compile_entry(
+            line.unwrap_or(1),
+            true,
+            "**",
+            dialect,
+        )?])
+    };
 
     let chosen = match event {
         Some(WorkflowEvent::Push) => {
             if !push.seen {
                 return Err("workflow does not define an 'on.push' trigger".into());
             }
-            push_rules.ok_or_else(|| {
-                String::from("workflow 'on.push' defines no 'paths' or 'paths-ignore' filter")
-            })?
+            match push_rules {
+                Some(entries) => entries,
+                None => unfiltered(push.event_line)?,
+            }
         }
         Some(WorkflowEvent::PullRequest) => {
             if !pull_request.seen {
                 return Err("workflow does not define an 'on.pull_request' trigger".into());
             }
-            pr_rules.ok_or_else(|| {
-                String::from(
-                    "workflow 'on.pull_request' defines no 'paths' or 'paths-ignore' filter",
-                )
-            })?
+            match pr_rules {
+                Some(entries) => entries,
+                None => unfiltered(pull_request.event_line)?,
+            }
         }
         None => match (push.seen, push_rules, pull_request.seen, pr_rules) {
             (true, Some(p), false, _) => p,
             (false, _, true, Some(pr)) => pr,
+            (true, None, false, _) => unfiltered(push.event_line)?,
+            (false, _, true, None) => unfiltered(pull_request.event_line)?,
+            (true, None, true, None) => unfiltered(push.event_line.or(pull_request.event_line))?,
             (true, Some(p), true, Some(pr)) => {
                 if same_entries(&p, &pr) {
                     pr
@@ -873,10 +897,8 @@ pub fn extract_github_workflow(
                     "workflow filters only one of 'push' and 'pull_request' (pass --workflow-event push|pull_request)".into(),
                 );
             }
-            _ => {
-                return Err(
-                    "workflow defines no 'paths' or 'paths-ignore' filters under 'on.push' or 'on.pull_request'".into(),
-                );
+            (false, _, false, _) => {
+                return Err("workflow defines no 'on.push' or 'on.pull_request' trigger".into());
             }
         },
     };
@@ -1098,5 +1120,29 @@ jobs:
             extract_github_workflow(mismatch, Some(WorkflowEvent::Push), GlobDialect::Github)
                 .unwrap();
         assert!(!push.explain_job("build", "Cargo.toml").0);
+    }
+
+    #[test]
+    fn unfiltered_push_and_pull_request_workflows_report_full_coverage() {
+        for yaml in [
+            "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
+            "on: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
+            "on:\n  push:\n    branches: [main]\n  pull_request:\njobs:\n  test:\n    runs-on: ubuntu-latest\n",
+        ] {
+            let rules = extract_github_workflow(yaml, None, GlobDialect::Github).unwrap();
+            assert!(rules.explain_job("test", "Cargo.toml").0, "{yaml}");
+            assert!(rules.explain_job("test", "src/lib.rs").0, "{yaml}");
+            assert!(rules.explain_job("test", "docs/readme.md").0, "{yaml}");
+        }
+        // Only workflow_dispatch (no push/pull_request) still fails closed.
+        let manual = "on:\n  workflow_dispatch:\njobs:\n  test:\n    runs-on: ubuntu-latest\n";
+        assert!(extract_github_workflow(manual, None, GlobDialect::Github).is_err());
+        // Filtered push + unfiltered pull_request still requires --workflow-event.
+        let mixed = "on:\n  push:\n    paths: ['src/**']\n  pull_request:\njobs:\n  test:\n    runs-on: ubuntu-latest\n";
+        assert!(extract_github_workflow(mixed, None, GlobDialect::Github).is_err());
+        let pr =
+            extract_github_workflow(mixed, Some(WorkflowEvent::PullRequest), GlobDialect::Github)
+                .unwrap();
+        assert!(pr.explain_job("test", "Cargo.toml").0);
     }
 }
