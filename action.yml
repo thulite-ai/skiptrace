@@ -33,6 +33,14 @@ inputs:
     description: 'Optional trigger disambiguator (push or pull_request) for --github-workflow'
     required: false
     default: ''
+  dorny-filters:
+    description: 'Path to a dorny/paths-filter filters file, or a workflow with inline filters'
+    required: false
+    default: ''
+  dorny-quantifier:
+    description: 'predicate-quantifier of a dorny-filters file (some or every)'
+    required: false
+    default: ''
   selector-cmd:
     description: 'Executable path selector (alternative to rules/github-workflow)'
     required: false
@@ -73,6 +81,10 @@ inputs:
     description: 'Compute and replay minimal faithful literal rule suggestions with blast radius'
     required: false
     default: 'true'
+  blind-spots:
+    description: 'Add tracked files that no job filter selects to the report'
+    required: false
+    default: 'false'
   evidence:
     description: 'Optional file path for thulite-evidence-v1 JSON output'
     required: false
@@ -111,6 +123,9 @@ runs:
         INPUT_RULES: ${{ inputs.rules }}
         INPUT_WORKFLOW: ${{ inputs.github-workflow }}
         INPUT_WORKFLOW_EVENT: ${{ inputs.workflow-event }}
+        INPUT_DORNY_FILTERS: ${{ inputs.dorny-filters }}
+        INPUT_DORNY_QUANTIFIER: ${{ inputs.dorny-quantifier }}
+        INPUT_BLIND_SPOTS: ${{ inputs.blind-spots }}
         INPUT_SELECTOR_CMD: ${{ inputs.selector-cmd }}
         INPUT_GLOB_DIALECT: ${{ inputs.glob-dialect }}
         INPUT_BASE_RULES: ${{ inputs.base-rules }}
@@ -142,6 +157,9 @@ runs:
         [ -n "$INPUT_RULES" ] && args+=(--rules "$INPUT_RULES")
         [ -n "$INPUT_WORKFLOW" ] && args+=(--github-workflow "$INPUT_WORKFLOW")
         [ -n "$INPUT_WORKFLOW_EVENT" ] && args+=(--workflow-event "$INPUT_WORKFLOW_EVENT")
+        [ -n "$INPUT_DORNY_FILTERS" ] && args+=(--dorny-filters "$INPUT_DORNY_FILTERS")
+        [ -n "$INPUT_DORNY_QUANTIFIER" ] && args+=(--dorny-quantifier "$INPUT_DORNY_QUANTIFIER")
+        [ "$INPUT_BLIND_SPOTS" = "true" ] && args+=(--blind-spots)
         [ -n "$INPUT_SELECTOR_CMD" ] && args+=(--selector-cmd "$INPUT_SELECTOR_CMD")
         [ -n "$INPUT_GLOB_DIALECT" ] && args+=(--glob-dialect "$INPUT_GLOB_DIALECT")
         [ -n "$INPUT_BASE_RULES" ] && args+=(--base-rules "$INPUT_BASE_RULES")

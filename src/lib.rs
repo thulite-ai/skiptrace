@@ -1,13 +1,18 @@
 #![forbid(unsafe_code)]
 //! Compare tracked inputs witnessed in one job configuration with its CI selector.
 
+mod blind;
+mod dorny;
 pub mod evidence;
 mod json;
 mod paths;
 mod selector;
+mod sha256;
 pub mod trace;
 mod workflow;
 
+pub use blind::{BlindSpots, DirectoryCoverage, blind_spots};
+pub use dorny::{PredicateQuantifier, extract_dorny_filters};
 pub use json::{observation_lines, observations};
 pub use paths::Repository;
 pub use selector::{External, GlobDialect, MatchReason, Rules, Selector};
@@ -298,11 +303,13 @@ pub struct Report {
     /// inspection errors and incomplete traces.
     pub evidence_gaps: Vec<String>,
     pub strict: bool,
+    /// Repo-wide filter coverage, when requested. It never changes the exit code.
+    pub blind_spots: Option<BlindSpots>,
     observation_checked: Vec<BTreeSet<String>>,
 }
 
-fn format_path_display(path: &str) -> String {
-    if path.chars().any(char::is_control) {
+pub(crate) fn format_path_display(path: &str) -> String {
+    if path.chars().any(json::is_unsafe_display) {
         json::quote(path)
     } else {
         path.to_owned()
@@ -447,6 +454,9 @@ impl Report {
                 .collect::<Vec<_>>()
                 .join(",");
             extra.push_str(&format!(",\"evidence_floor_shortfalls\":[{floors}]"));
+        }
+        if let Some(blind) = &self.blind_spots {
+            extra.push_str(&format!(",\"blind_spots\":{}", blind.to_json()));
         }
         format!(
             "{{\"checked_paths\":{},\"covered_paths\":{},\"misses\":{},\"unknown_traces\":{},\"absent\":{},\"incomplete\":{},\"strict\":{},\"counterexamples\":[{}],\"absent_observations\":[{}],\"incomplete_traces\":[{}],\"evidence_gaps\":{},\"errors\":{}{extra}}}",
@@ -647,6 +657,9 @@ impl Report {
                 self.ghost_misses.len()
             )
             .unwrap();
+        }
+        if let Some(blind) = &self.blind_spots {
+            write!(out, "\n\n{}", blind.text()).unwrap();
         }
         out
     }
@@ -911,7 +924,7 @@ pub fn audit_with_options(
         } else {
             report
                 .errors
-                .push("--suggest requires built-in --rules or --github-workflow".into());
+                .push("--suggest requires --rules, --github-workflow, or --dorny-filters".into());
         }
     }
 
@@ -937,7 +950,12 @@ fn compute_suggestion(
     let mut refused = Vec::new();
     for (job, paths) in &missed_by_job {
         for path in paths {
-            match rules.literal_pattern(path) {
+            let pattern = if rules.is_sealed(job) {
+                Err("every pattern of this filter must match (predicate-quantifier 'every'), so adding one narrows it".into())
+            } else {
+                rules.literal_pattern(path)
+            };
+            match pattern {
                 Ok(pattern) => {
                     additions.entry(job.clone()).or_default().push(pattern);
                 }

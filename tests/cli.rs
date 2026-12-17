@@ -1365,3 +1365,585 @@ fn live_skiptrace_run_cargo_metadata_and_json_outputs() {
         assert!(status.success(), "invalid JSON in {}", path.display());
     }
 }
+
+/// `skiptrace run` over the fixture's git checkout, with `rules` as the filter.
+#[cfg(target_os = "linux")]
+fn live_run(f: &Fixture, options: &[&str], command: &[&str]) -> Command {
+    let mut c = Command::new(BIN);
+    c.current_dir(&f.0)
+        .args(["run", "--repo", ".", "--job", "package", "--revision", "r1"])
+        .args(options)
+        .arg("--")
+        .args(command);
+    c
+}
+
+#[cfg(target_os = "linux")]
+const PYTHON: [&str; 3] = ["python3", "-IS", "-c"];
+
+/// Parse JSON with a real parser and evaluate one expression over it as `d`.
+fn json_eval(path: &std::path::Path, expression: &str) -> String {
+    let out = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            "import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))",
+            path.to_str().unwrap(),
+            expression,
+        ])
+        .output()
+        .unwrap();
+    check(out, 0).trim().to_owned()
+}
+
+const KEYS: &str = "['schema', 'tool', 'tool_version', 'command', 'outcome', 'complete', 'exit_code', 'subjects', 'claims', 'non_claims', 'details']";
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_received_descriptor_fails_closed() {
+    let f = Fixture::new();
+    f.git_track("assets");
+    // The second message carries a descriptor, so its reads name no file.
+    let program = r#"import os, socket
+open("assets/index").close()
+a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+a.send(b"cmsg_type=SCM_RIGHTS")
+b.recvmsg(64)
+if PASS:
+    fd = os.open("assets/type/menu.font", os.O_RDONLY)
+    socket.send_fds(a, [b"x"], [fd])
+    _, fds, _, _ = socket.recv_fds(b, 1, 1)
+    assert os.read(fds[0], 4) == b"menu"
+"#;
+    let run = |pass: &str, options: &[&str]| {
+        let program = program.replace("PASS", pass);
+        live_run(&f, options, &[&PYTHON[..], &[&program]].concat())
+            .output()
+            .unwrap()
+    };
+
+    let plain = check(run("False", &[]), 0);
+    assert!(plain.contains(r#""trace_complete":true"#), "{plain}");
+
+    let out = run("True", &[]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("SCM_RIGHTS"));
+    let observed = check(out, 2);
+    assert!(observed.contains(r#""trace_complete":false"#), "{observed}");
+
+    let audited = check(
+        run("True", &["--rules", "rules", "--evidence", "ev.json"]),
+        2,
+    );
+    assert!(audited.contains("unknown traces 1"), "{audited}");
+    assert_eq!(
+        json_eval(
+            &f.0.join("ev.json"),
+            "d['outcome'], d['complete'], d['exit_code'], any('SCM_RIGHTS' in e for e in d['details']['errors'])"
+        ),
+        "('unknown', False, 2, True)"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_io_uring_and_pidfd_getfd_fail_closed_when_the_kernel_allows_them() {
+    let f = Fixture::new();
+    f.git_track("assets");
+    for (name, call) in [
+        ("io_uring_setup", "libc.syscall(425, 4, params)"),
+        (
+            "pidfd_getfd",
+            "libc.syscall(438, os.pidfd_open(os.getpid()), fd, 0)",
+        ),
+    ] {
+        let program = format!(
+            r#"import ctypes, os
+fd = os.open("assets/index", os.O_RDONLY)
+libc = ctypes.CDLL(None, use_errno=True)
+params = ctypes.create_string_buffer(120)
+got = {call}
+open("result", "w").write("allowed" if got >= 0 else "refused")
+"#
+        );
+        let out = live_run(&f, &[], &[&PYTHON[..], &[&program]].concat())
+            .output()
+            .unwrap();
+        // A sandbox may refuse the call. Then nothing was hidden.
+        if fs::read_to_string(f.0.join("result")).unwrap() == "refused" {
+            assert!(check(out, 0).contains(r#""trace_complete":true"#));
+            continue;
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(stderr.contains(&format!("{name} succeeded")), "{stderr}");
+        assert!(check(out, 2).contains(r#""trace_complete":false"#));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_command_output_is_visible_and_kept_off_reports() {
+    let f = Fixture::new();
+    f.git_track("assets");
+    let command = ["sh", "-c", "cat assets/index; echo problem >&2"];
+    let both = |options: &[&str]| {
+        let out = live_run(&f, options, &command).output().unwrap();
+        let err = String::from_utf8(out.stderr.clone()).unwrap();
+        (check(out, 0), err)
+    };
+
+    // JSONL on stdout: the command's stdout moves to stderr.
+    let (out, err) = both(&[]);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(out.starts_with('{') && !out.contains("indexproblem"));
+    assert_eq!(err, "indexproblem\n");
+
+    // A report on stdout: the same, with or without --out.
+    let (out, err) = both(&["--rules", "rules", "--json", "--out", "runs"]);
+    assert!(
+        out.starts_with('{') && out.trim_end().ends_with('}'),
+        "{out}"
+    );
+    assert_eq!(err, "indexproblem\n");
+
+    // Capture to a file: stdout belongs to the command.
+    let (out, err) = both(&["--out", "runs"]);
+    assert_eq!((out.as_str(), err.as_str()), ("index", "problem\n"));
+    assert!(
+        fs::read_to_string(f.0.join("runs"))
+            .unwrap()
+            .contains("assets/index")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_command_output_streams_in_constant_memory() {
+    use std::io::Read;
+    use std::process::Stdio;
+    const SIZE: u64 = 48 << 20;
+
+    let f = Fixture::new();
+    f.git_track("assets");
+    // `cat` holds the command open until the test closes stdin.
+    let script = format!("cat assets/index >/dev/null; head -c {SIZE} /dev/zero; cat >/dev/null");
+    let mut child = live_run(&f, &[], &["sh", "-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // All of it arrives while the command is still running.
+    let stream = child.stderr.take().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Return the stream as well, so that it stays open for the command.
+        let mut part = stream.take(SIZE);
+        let copied = std::io::copy(&mut part, &mut std::io::sink());
+        send.send((copied, part)).ok();
+    });
+    let received = receive.recv_timeout(std::time::Duration::from_secs(60));
+    let status = fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
+    let peak_kib: u64 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))
+        .and_then(|l| l.trim().strip_suffix(" kB"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    let (copied, _stream) = received.expect("output did not arrive while the command ran");
+    assert_eq!(copied.unwrap(), SIZE);
+    assert!(peak_kib < 24 << 10, "peak resident set was {peak_kib} KiB");
+    assert!(check(out, 0).contains(r#""trace_complete":true"#));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_trace_path_cannot_start_a_command() {
+    let f = Fixture::new();
+    f.git_track("assets");
+    let nope = f.0.join("nope");
+    let ran = f.0.join("ran");
+    let command = ["sh", "-c", "cat assets/index >/dev/null; : > ran"];
+    for path in [
+        format!("!touch {}", nope.display()),
+        format!("|touch {}", nope.display()),
+    ] {
+        let out = live_run(&f, &["--keep-trace", &path], &command)
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stderr).contains("refusing trace path"));
+        check(out, 2);
+        let out = live_run(&f, &[], &command)
+            .env("TMPDIR", &path)
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stderr).contains("refusing trace path"));
+        check(out, 2);
+        assert!(!nope.exists(), "strace ran {path:?}");
+        assert!(
+            !ran.exists(),
+            "the command ran although {path:?} is refused"
+        );
+    }
+
+    // Relative names resolve against the caller, not the traced command's cwd.
+    for path in ["kept.trace", "./!odd"] {
+        let options = ["--cwd", "assets", "--keep-trace", path];
+        check(
+            live_run(&f, &options, &["cat", "index"]).output().unwrap(),
+            0,
+        );
+        let trace = fs::read_to_string(f.0.join(path)).unwrap();
+        assert!(trace.contains("execve("), "{path}");
+    }
+    assert!(!f.0.join("assets/kept.trace").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_directory_named_like_a_deleted_one() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("e (deleted)")).unwrap();
+    f.write("e (deleted)/input", "x");
+    f.git_track("e (deleted)/input");
+    let program = r#"import os
+fd = os.open("e (deleted)", os.O_RDONLY)
+os.close(os.open("input", os.O_RDONLY, dir_fd=fd))
+os.chdir(fd)
+open("input").close()"#;
+    let read = live_run(&f, &[], &[&PYTHON[..], &[program]].concat())
+        .output()
+        .unwrap();
+    let out = check(read, 0);
+    assert!(
+        out.contains(r#""observed_paths":["e (deleted)/input"],"trace_complete":true"#),
+        "{out}"
+    );
+    let shell = ["sh", "-c", "cd 'e (deleted)' && cat input"];
+    let out = check(live_run(&f, &[], &shell).output().unwrap(), 0);
+    assert!(out.contains("e (deleted)/input"), "{out}");
+
+    // A removed cwd stays unresolved, also next to a directory with its marker name.
+    for name in ["gone", "e"] {
+        let program = format!(
+            "import os\nopen('e (deleted)/input').close()\nos.mkdir('{name}')\nos.chdir('{name}')\nos.rmdir('../{name}')\nos.stat('.')"
+        );
+        let out = live_run(&f, &[], &[&PYTHON[..], &[&program]].concat())
+            .output()
+            .unwrap();
+        assert!(
+            check(out, 2).contains(r#""trace_complete":false"#),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn workflow_list_continuation_is_refused_and_replaces_old_evidence() {
+    let f = Fixture::new();
+    f.write("runs", &row("build", r#""assets/index""#, "true"));
+    let audit = |list: &str| {
+        f.write(
+            "ci.yml",
+            &format!(
+                "on:\n  push:\n    paths:\n      - assets/**\n{list}jobs:\n  build:\n    runs-on: ubuntu-latest\n"
+            ),
+        );
+        f.cmd("audit")
+            .args([
+                "--observations",
+                "runs",
+                "--github-workflow",
+                "ci.yml",
+                "--evidence",
+                "ev.json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let ev = f.0.join("ev.json");
+    check(audit("      - docs/**\n"), 0);
+    assert_eq!(
+        json_eval(&ev, "d['outcome'], d['complete']"),
+        "('pass', True)"
+    );
+    let out = audit("        docs/**\n");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("line 5"));
+    check(out, 2);
+    assert_eq!(
+        json_eval(
+            &ev,
+            &format!("list(d)=={KEYS}, d['command'], d['outcome'], d['complete'], d['exit_code']")
+        ),
+        "(True, 'audit', 'unknown', False, 2)"
+    );
+}
+
+#[test]
+fn evidence_envelope_is_canonical_bound_and_deterministic() {
+    let f = Fixture::new();
+    f.write("runs", &row("package", r#""assets/index""#, "true"));
+    let ev = f.0.join("ev.json");
+    let audit = |code: i32, extra: &[&str]| {
+        let out = f
+            .cmd("audit")
+            .args([
+                "--observations",
+                "runs",
+                "--rules",
+                "rules",
+                "--evidence",
+                "ev.json",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        check(out, code);
+        fs::read(&ev).unwrap()
+    };
+    let first = audit(0, &["--strict"]);
+    assert_eq!(first, audit(0, &["--strict"]));
+    let checks = format!(
+        "list(d)=={KEYS}, d['schema'], d['tool'], d['tool_version']=='{}', d['command'], d['outcome'], d['complete'], d['exit_code'], [s['role'] for s in d['subjects']], len(d['non_claims'])>0, all(type(c) is str for c in d['claims']+d['non_claims']), type(d['details']) is dict",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(
+        json_eval(&ev, &checks),
+        "(True, 'thulite-evidence-v1', 'skiptrace', True, 'audit', 'pass', True, 0, ['manifest', 'observations', 'rules'], True, True, True)"
+    );
+    // Each digest is that of the named file's bytes.
+    let digests = format!(
+        "all(__import__('hashlib').sha256(open('{}/'+s['name'],'rb').read()).hexdigest()==s['sha256'] for s in d['subjects'])",
+        f.0.display()
+    );
+    assert_eq!(json_eval(&ev, &digests), "True");
+
+    // A run that checked no path never reads as complete, even without --strict.
+    f.write("runs", &row("package", "", "true"));
+    audit(0, &[]);
+    assert_eq!(json_eval(&ev, "d['complete'], d['claims']"), "(False, [])");
+
+    f.rules("src/**");
+    f.write("runs", &row("package", r#""assets/index""#, "true"));
+    audit(1, &[]);
+    assert_eq!(
+        json_eval(&ev, "d['outcome'], d['complete'], d['exit_code']"),
+        "('fail', True, 1)"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_run_evidence_is_byte_identical_across_runs() {
+    let f = Fixture::new();
+    f.git_track("assets");
+    let run = || {
+        let options = ["--rules", "rules", "--evidence", "ev.json"];
+        check(
+            live_run(&f, &options, &["cat", "assets/index"])
+                .output()
+                .unwrap(),
+            0,
+        );
+        fs::read(f.0.join("ev.json")).unwrap()
+    };
+    assert_eq!(run(), run());
+    assert_eq!(
+        json_eval(
+            &f.0.join("ev.json"),
+            "d['command'], [s['role'] for s in d['subjects']]"
+        ),
+        "('run', ['manifest', 'observation', 'rules'])"
+    );
+}
+
+#[test]
+fn dorny_filters_audit_and_extract() {
+    let f = Fixture::new();
+    f.write("runs", &row("fonts", r#""assets/type/menu.font""#, "true"));
+    f.write(
+        "filters.yml",
+        "fonts:\n  - 'assets/**/*.{font,ttf}'\nindex: assets/index\n",
+    );
+    let audit = |extra: &[&str]| {
+        f.cmd("audit")
+            .args(["--observations", "runs", "--explain"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    check(audit(&["--dorny-filters", "filters.yml"]), 0);
+
+    f.write(
+        "workflow.yml",
+        r#"on: pull_request
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          predicate-quantifier: every
+          filters: |
+            fonts:
+              - 'assets/**'
+              - '!assets/type/**'
+"#,
+    );
+    let miss = check(audit(&["--dorny-filters", "workflow.yml", "--suggest"]), 1);
+    assert!(
+        miss.contains("excluded by negation rule '!assets/type/**' at line 13"),
+        "{miss}"
+    );
+    assert!(miss.contains("suggestion refused"), "{miss}");
+
+    let extract = |args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(&f.0)
+            .arg("extract-rules")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let rules = check(extract(&["--dorny-filters", "workflow.yml"]), 0);
+    assert!(
+        rules.ends_with("fonts:\n  - 'assets/**'\n  - '!assets/type/**'\n"),
+        "{rules}"
+    );
+    // The extracted file gives the same verdict as a native rules file.
+    f.write("rules", &rules);
+    check(audit(&["--rules", "rules"]), 1);
+
+    f.write("multi.yml", "a:\n  - src/**\n    docs/**\n");
+    f.write("anchor.yml", "shared: &shared\n  - x\na:\n  - *shared\n");
+    for bad in [
+        &["--dorny-filters", "multi.yml"][..],
+        &["--dorny-filters", "anchor.yml"],
+        &["--dorny-filters", "absent.yml"],
+        &["--github-workflow", "workflow.yml"],
+        &["--dorny-filters", "filters.yml", "--glob-dialect", "github"],
+        &["--dorny-filters", "filters.yml", "--dorny-quantifier", "x"],
+        &[
+            "--dorny-filters",
+            "workflow.yml",
+            "--dorny-quantifier",
+            "some",
+        ],
+        &[],
+    ] {
+        check(extract(bad), 2);
+    }
+}
+
+#[test]
+fn blind_spots_report_json_html_and_evidence() {
+    let f = Fixture::new();
+    let hostile = "x/<img src=x onerror=alert(1)>&\"'.rs";
+    f.write(
+        "tracked",
+        &format!("Cargo.toml\nassets/index\nassets/type/menu.font\ndocs/a.md\n{hostile}\n"),
+    );
+    f.write(
+        "rules",
+        "dead:\n  - 'old/**'\ndocs:\n  - 'docs/**'\npackage:\n  - 'assets/*'\n  - 'docs/**'\n",
+    );
+    let run = |mode: &str, extra: &[&str]| {
+        f.cmd(mode)
+            .args(["--rules", "rules"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+
+    let text = check(run("blind-spots", &[]), 0);
+    for expected in [
+        "blind spots: 3 of 5 tracked files are selected by 0 CI jobs (40.00% covered)",
+        "COVERS NOTHING",
+        "ZERO COVERAGE",
+        "  Cargo.toml\n",
+        "  assets/type/menu.font\n",
+    ] {
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+    assert!(!text.contains("  assets/index\n"), "{text}");
+    assert_eq!(text, check(run("--blind-spots", &[]), 0));
+
+    let out = check(
+        run(
+            "blind-spots",
+            &[
+                "--format",
+                "json",
+                "--html",
+                "matrix.html",
+                "--evidence",
+                "ev.json",
+            ],
+        ),
+        0,
+    );
+    f.write("out.json", &out);
+    assert_eq!(
+        json_eval(
+            &f.0.join("out.json"),
+            "d['blind_spot_count'], d['coverage_percent'], d['blind_spots'][:2], [(j['job_id'], j['covered_files'], j['covers_nothing']) for j in d['jobs']], [(x['path'], x['tracked_files'], x['blind_spots'], x['zero_coverage']) for x in d['directories']], d['directories'][3]['covered_by_job']"
+        ),
+        "(3, 40.0, ['Cargo.toml', 'assets/type/menu.font'], [('dead', 0, True), ('docs', 1, False), ('package', 2, False)], [('.', 1, 1, True), ('assets', 1, 0, False), ('assets/type', 1, 1, True), ('docs', 1, 0, False), ('x', 1, 1, True)], {'dead': 0, 'docs': 1, 'package': 1})"
+    );
+    let html = fs::read_to_string(f.0.join("matrix.html")).unwrap();
+    assert!(!html.contains("<img") && !html.contains("<script") && !html.contains("://"));
+    assert!(html.contains("x/&lt;img src=x onerror=alert(1)&gt;&amp;&quot;&#39;.rs"));
+    assert!(html.contains("zero coverage") && html.contains("covers nothing"));
+    assert!(html.contains("color-scheme:dark"));
+    assert_eq!(
+        json_eval(
+            &f.0.join("ev.json"),
+            &format!(
+                "list(d)=={KEYS}, d['tool'], d['command'], d['outcome'], d['complete'], d['exit_code'], [s['role'] for s in d['subjects']], d['details']['matrix']['blind_spot_count'], len(d['non_claims'])>0"
+            )
+        ),
+        "(True, 'skiptrace', 'blind-spots', 'info', True, 0, ['html_report', 'manifest', 'rules'], 3, True)"
+    );
+
+    // Gating is opt-in.
+    let gate = ["--fail-on-blind-spots", "--evidence", "ev.json"];
+    check(run("blind-spots", &gate), 1);
+    assert_eq!(
+        json_eval(&f.0.join("ev.json"), "d['outcome'], d['exit_code']"),
+        "('fail', 1)"
+    );
+    f.write("rules", "all:\n  - '**'\n");
+    let full = check(run("blind-spots", &gate), 0);
+    assert!(full.contains("every tracked file is selected"), "{full}");
+    assert_eq!(json_eval(&f.0.join("ev.json"), "d['outcome']"), "pass");
+
+    // As an audit option the matrix is added and the verdict stays the same.
+    f.rules("assets/**");
+    f.write("runs", &row("package", r#""assets/index""#, "true"));
+    let audit = ["--observations", "runs", "--blind-spots"];
+    let text = check(run("audit", &audit), 0);
+    assert!(text.contains("checked 1 paths") && text.contains("blind spots: 3 of 5"));
+    let json = check(run("audit", &[&audit[..], &["--json"]].concat()), 0);
+    f.write("out.json", &json);
+    assert_eq!(
+        json_eval(
+            &f.0.join("out.json"),
+            "d['blind_spots']['blind_spot_count']"
+        ),
+        "3"
+    );
+
+    // Unusable input is an error with an 'unknown' receipt, not an empty matrix.
+    f.write("tracked", "");
+    check(run("blind-spots", &["--evidence", "ev.json"]), 2);
+    assert_eq!(
+        json_eval(&f.0.join("ev.json"), "d['command'], d['outcome']"),
+        "('blind-spots', 'unknown')"
+    );
+    f.write("tracked", "a\n");
+    check(run("blind-spots", &["--format", "xml"]), 2);
+    check(run("blind-spots", &["--strict"]), 2);
+}

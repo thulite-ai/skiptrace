@@ -1,6 +1,6 @@
 use crate::{Observation, Result, valid_job};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -166,6 +166,8 @@ impl RuleEntry {
 pub struct Rules {
     dialect: GlobDialect,
     jobs: BTreeMap<String, Vec<RuleEntry>>,
+    /// Jobs whose source would change meaning if a literal rule were added.
+    sealed: BTreeSet<String>,
 }
 
 impl Rules {
@@ -214,14 +216,46 @@ impl Rules {
         if jobs.is_empty() {
             return Err("empty filter specification".into());
         }
-        Ok(Self { dialect, jobs })
+        Ok(Self::from_entries(dialect, jobs))
     }
 
     pub(crate) fn from_entries(
         dialect: GlobDialect,
         jobs: BTreeMap<String, Vec<RuleEntry>>,
     ) -> Self {
-        Self { dialect, jobs }
+        Self {
+            dialect,
+            jobs,
+            sealed: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn seal(&mut self, job: String) {
+        self.sealed.insert(job);
+    }
+
+    pub(crate) fn is_sealed(&self, job: &str) -> bool {
+        self.sealed.contains(job)
+    }
+
+    /// Job IDs (or filter group names) that have a filter block, in order.
+    pub fn job_ids(&self) -> impl Iterator<Item = &str> {
+        self.jobs.keys().map(String::as_str)
+    }
+
+    /// Render these rules in the `--rules` file format. Parsing the result with
+    /// the same dialect selects the same paths.
+    pub fn to_rules_text(&self) -> String {
+        let mut out = String::new();
+        for (job, entries) in &self.jobs {
+            out.push_str(job);
+            out.push_str(":\n");
+            for entry in entries {
+                let sign = if entry.include { "" } else { "!" };
+                out.push_str(&format!("  - '{sign}{}'\n", entry.pattern));
+            }
+        }
+        out
     }
 
     pub(crate) fn compile_entry(

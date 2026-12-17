@@ -2,6 +2,20 @@ use crate::{Observation, Result};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
+/// Characters that could hide or reorder text when a receipt is displayed:
+/// controls, line separators and bidirectional formatting.
+pub(crate) fn is_unsafe_display(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{61c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+        )
+}
+
 pub fn quote(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
@@ -11,7 +25,8 @@ pub fn quote(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c < ' ' => write!(out, "\\u{:04x}", c as u32).unwrap(),
+            // Every such character is in the basic plane: one escape is enough.
+            c if is_unsafe_display(c) => write!(out, "\\u{:04x}", c as u32).unwrap(),
             _ => out.push(c),
         }
     }
@@ -183,6 +198,9 @@ mod tests {
         let s = "é🐝\\\"\n\x07";
         assert_eq!(Parser(&quote(s)).string().unwrap(), s);
         assert_eq!(Parser(r#""\ud83d\udc1d""#).string().unwrap(), "🐝");
+        let hidden = "a\u{7f}\u{85}\u{202e}\u{2028}\u{feff}b";
+        assert_eq!(quote(hidden), r#""a\u007f\u0085\u202e\u2028\ufeffb""#);
+        assert_eq!(Parser(&quote(hidden)).string().unwrap(), hidden);
         for bad in [r#""\ud800""#, r#""\udc00""#, r#""\x20""#] {
             assert!(Parser(bad).string().is_err());
         }

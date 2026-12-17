@@ -284,7 +284,16 @@ fn events(input: &str) -> Result<Vec<Event>> {
                     pending.remove(&pid);
                 } else if body.starts_with("+++ exited with ")
                     && body.ends_with(" +++")
-                    && matches!(pending_name, "wait4" | "waitid" | "exit" | "exit_group")
+                    && matches!(
+                        pending_name,
+                        "wait4"
+                            | "waitid"
+                            | "exit"
+                            | "exit_group"
+                            | "recvmsg"
+                            | "recvmmsg"
+                            | "recvmmsg_time64"
+                    )
                 {
                     // Sibling thread terminated by another thread's `exit_group`.
                     pending.remove(&pid);
@@ -460,17 +469,101 @@ fn descriptor_number(fd: &str) -> Result<i32> {
     number(fd.split_once('<').map_or(fd, |(value, _)| value))
 }
 
+/// The kernel's marker for an unlinked dentry. A file may also carry this name.
+const DELETED: &str = " (deleted)";
+
 fn annotated_path(fd: &str) -> Result<Option<PathBuf>> {
-    if let Some((_, rest)) = fd.split_once('<') {
-        let p = rest
-            .strip_suffix('>')
-            .ok_or("unfinished descriptor annotation")?;
-        if p.starts_with('/') && !p.contains(['<', '>']) && !p.ends_with(" (deleted)") {
-            return Ok(Some(decode_path(p)?.into()));
-        }
+    let Some((_, rest)) = fd.split_once('<') else {
+        return Ok(None);
+    };
+    // Newer strace prints the marker outside the annotation: `3</path>(deleted)`.
+    if rest.ends_with(">(deleted)") {
+        return Err(format!("deleted descriptor {fd}"));
+    }
+    let p = rest
+        .strip_suffix('>')
+        .ok_or("unfinished descriptor annotation")?;
+    if !p.starts_with('/') || p.contains(['<', '>']) {
         return Err(format!("unresolved descriptor {fd}"));
     }
-    Ok(None)
+    let path = PathBuf::from(decode_path(p)?);
+    // `AT_FDCWD</path (deleted)>` is ambiguous: it is either the kernel marker or
+    // a real name. Only an existing literal path can be the latter. Callers still
+    // compare the result with the tracked cwd or descriptor, so a deleted `x`
+    // next to a real `x (deleted)` does not resolve to the wrong directory.
+    if names_deleted(&path) && path.symlink_metadata().is_err() {
+        return Err(format!("deleted descriptor {fd}"));
+    }
+    Ok(Some(path))
+}
+
+fn names_deleted(path: &Path) -> bool {
+    path.as_os_str()
+        .as_encoded_bytes()
+        .ends_with(DELETED.as_bytes())
+}
+
+/// Replace every quoted string by `""` so that payload bytes chosen by a peer
+/// cannot imitate decoded syscall fields. Also reports whether all were closed.
+fn without_strings(s: &str) -> (String, bool) {
+    let mut out = String::with_capacity(s.len());
+    let (mut quoted, mut escaped) = (false, false);
+    for c in s.chars() {
+        if !quoted {
+            out.push(c);
+            quoted = c == '"';
+        } else if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            out.push(c);
+            quoted = false;
+        }
+    }
+    (out, !quoted)
+}
+
+/// Check one `recvmsg`-family call. Returns `true` when the call never returned
+/// because its process was terminated. A received `SCM_RIGHTS` descriptor can
+/// name a file whose open was never witnessed, and so can any control data that
+/// strace did not decode in full.
+fn received_message(name: &str, rest: &str) -> Result<bool> {
+    let (text, closed) = without_strings(rest);
+    if text.contains("SCM_RIGHTS") {
+        return Err(format!(
+            "{name} received file descriptors (SCM_RIGHTS): reads through them are invisible to this capture"
+        ));
+    }
+    if !closed {
+        return Err("unfinished string in received message".into());
+    }
+    let (call, ret) = text.rsplit_once(" = ").ok_or("missing syscall result")?;
+    if !call.trim_end().ends_with(')') {
+        return Err("missing syscall result".into());
+    }
+    if ret == "?" {
+        return Ok(true);
+    }
+    if ret.starts_with("? ERESTART") || failed_result(ret)? {
+        return Ok(false);
+    }
+    let received = number(ret.split(' ').next().unwrap_or(ret))?;
+    if received == 0 && name != "recvmsg" {
+        return Ok(false);
+    }
+    let undecoded = !text.contains("msg_controllen=")
+        || (name != "recvmsg" && text.contains("}, ...]"))
+        || text.split("msg_control=").skip(1).any(|field| {
+            let control = field.split("msg_controllen=").next().unwrap_or(field);
+            !control.starts_with(['[', 'N']) || control.contains("...")
+        });
+    if undecoded {
+        return Err(format!(
+            "{name} control data was not fully decoded: received descriptors cannot be ruled out"
+        ));
+    }
+    Ok(false)
 }
 
 impl Process {
@@ -478,6 +571,13 @@ impl Process {
         // When `strace -y` provides a kernel-resolved descriptor path annotation,
         // trust it directly instead of relying on shared-table ordering.
         if let Some(path) = annotated_path(fd)? {
+            // The cwd annotation was already compared with the tracked cwd.
+            if names_deleted(&path) && !fd.starts_with("AT_FDCWD<") {
+                let num = descriptor_number(fd)?;
+                if self.fds.borrow().entries.get(&num).map(|e| &e.path) != Some(&path) {
+                    return Err(format!("ambiguous deleted descriptor {fd}"));
+                }
+            }
             return Ok(path);
         }
         if fd == "AT_FDCWD" {
@@ -632,6 +732,10 @@ impl Import<'_> {
         let (name, rest) = body
             .split_once('(')
             .ok_or("invalid syscall or process termination")?;
+        if matches!(name, "recvmsg" | "recvmmsg" | "recvmmsg_time64") {
+            proc.dying = received_message(name, rest)?;
+            return Ok(());
+        }
         let (args, ret) = arguments_and_result(rest)?;
         if let Some(fd) = args.first().filter(|fd| fd.starts_with("AT_FDCWD<"))
             && let Some(observed) = annotated_path(fd)?
@@ -643,6 +747,10 @@ impl Import<'_> {
             if self.options.capture_ghosts && is_enoent(ret) {
                 self.record_ghost(pid, name, &args);
             }
+            return Ok(());
+        }
+        // The kernel undid the call to deliver a signal; a retry is logged again.
+        if ret.starts_with("? ERESTART") {
             return Ok(());
         }
         if ret == "?" {
@@ -936,6 +1044,21 @@ impl Import<'_> {
                 self.saw_checkout |= observed.starts_with(self.repo.root());
             }
             "wait4" | "waitid" => (),
+            "io_uring_setup" | "io_uring_enter" | "io_uring_register" => {
+                return Err(format!(
+                    "{name} succeeded: file access through io_uring is invisible to this capture"
+                ));
+            }
+            "open_by_handle_at" => {
+                return Err(format!(
+                    "{name} succeeded: a file opened by handle has no witnessed pathname"
+                ));
+            }
+            "pidfd_getfd" => {
+                return Err(format!(
+                    "{name} succeeded: reads through a copied descriptor are invisible to this capture"
+                ));
+            }
             _ => return Err(format!("unsupported successful syscall {name}")),
         }
         Ok(())
@@ -1178,6 +1301,151 @@ mod tests {
             cap.ghost_paths.into_iter().collect::<Vec<_>>(),
             vec![".cargo/config.toml", "build.rs"]
         );
+    }
+
+    /// Import `calls` between a tracked read and a clean root exit.
+    fn import_calls(tag: &str, calls: &str) -> Capture {
+        let tmp = std::env::temp_dir().join(format!("skiptrace-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("input"), "x").unwrap();
+        let repo = Repository::new(&tmp, ["input".into()]).unwrap();
+        let root = repo.root().display().to_string();
+        let calls = calls.replace("ROOT", &root);
+        let stream = format!(
+            "7 execve(\"/bin/sh\", [\"sh\"], 0x0) = 0\n7 openat(AT_FDCWD<{root}>, \"input\", O_RDONLY) = 3<{root}/input>\n{calls}\n7 +++ exited with 0 +++\n"
+        );
+        let cap = import(&repo, Path::new("."), &stream);
+        std::fs::remove_dir_all(&tmp).ok();
+        cap
+    }
+
+    #[test]
+    fn every_invisible_file_access_call_fails_closed() {
+        for (name, call) in [
+            (
+                "io_uring_setup",
+                "io_uring_setup(4, {flags=0, sq_entries=4, sq_off={head=0, tail=4}}) = 4<anon_inode:[io_uring]>",
+            ),
+            (
+                "io_uring_enter",
+                "io_uring_enter(4<anon_inode:[io_uring]>, 1, 1, IORING_ENTER_GETEVENTS, NULL, 8) = 1",
+            ),
+            (
+                "io_uring_enter",
+                "io_uring_enter(4<anon_inode:[io_uring]>, 0, 0, 0, NULL, 8) = 0",
+            ),
+            (
+                "io_uring_register",
+                "io_uring_register(4<anon_inode:[io_uring]>, IORING_REGISTER_FILES, [3</x>], 1) = 0",
+            ),
+            (
+                "open_by_handle_at",
+                r#"open_by_handle_at(5</>, {handle_bytes=8, handle_type=1, f_handle="\x00"}, O_RDONLY) = 6<ROOT/input>"#,
+            ),
+            (
+                "pidfd_getfd",
+                "pidfd_getfd(4<anon_inode:[pidfd]>, 5<ROOT/input>, 0) = 6<ROOT/input>",
+            ),
+            (
+                "SCM_RIGHTS",
+                r#"recvmsg(4<socket:[1]>, {msg_name=NULL, msg_namelen=0, msg_iov=[{iov_base="x", iov_len=1}], msg_iovlen=1, msg_control=[{cmsg_len=20, cmsg_level=SOL_SOCKET, cmsg_type=SCM_RIGHTS, cmsg_data=[6</a"b>]}], msg_controllen=24, msg_flags=0}, 0) = 1"#,
+            ),
+            (
+                "SCM_RIGHTS",
+                r#"recvmmsg(4<socket:[1]>, [{msg_hdr={msg_name=NULL, msg_namelen=0, msg_iov=[{iov_base="x", iov_len=1}], msg_iovlen=1, msg_control=[{cmsg_len=28, cmsg_level=SOL_SOCKET, cmsg_type=SCM_CREDENTIALS, cmsg_data={pid=1, uid=1, gid=1}}, {cmsg_len=20, cmsg_level=SOL_SOCKET, cmsg_type=SCM_RIGHTS, cmsg_data=[6</a>]}], msg_controllen=56, msg_flags=0}, msg_len=1}], 1, 0, NULL) = 1"#,
+            ),
+            (
+                "not fully decoded",
+                r#"recvmsg(4<socket:[1]>, {msg_name=NULL, msg_namelen=0, msg_iov=[{iov_base="x", iov_len=1}], msg_iovlen=1, msg_control=0x7ffe, msg_controllen=24, msg_flags=0}, 0) = 1"#,
+            ),
+            (
+                "not fully decoded",
+                r#"recvmsg(4<socket:[1]>, {msg_name=NULL, msg_namelen=0, msg_iov=[{iov_base="x", iov_len=1}], msg_iovlen=1, msg_control=[{cmsg_len=20, cmsg_level=SOL_IP, cmsg_type=IP_TTL, cmsg_data=[64]}, ...], msg_controllen=9000, msg_flags=0}, 0) = 1"#,
+            ),
+            ("not fully decoded", "recvmsg(4<socket:[1]>, 0x7ffe, 0) = 1"),
+            (
+                "not fully decoded",
+                "recvmmsg(4<socket:[1]>, 0x7ffe, 1, 0, NULL) = 1",
+            ),
+        ] {
+            let cap = import_calls("blind", &format!("7 {call}"));
+            let error = cap.error.unwrap_or_default();
+            assert!(error.contains(name), "{call}: {error:?}");
+            assert!(cap.paths.contains("input"));
+        }
+        // The same verdict applies when the call is split across two lines.
+        let cap = import_calls(
+            "blind-split",
+            "7 recvmsg(4<socket:[1]>,  <unfinished ...>\n7 <... recvmsg resumed>{msg_control=[{cmsg_level=SOL_SOCKET, cmsg_type=SCM_RIGHTS, cmsg_data=[6</a>]}], msg_controllen=24, msg_flags=0}, 0) = 1",
+        );
+        assert!(cap.error.unwrap().contains("SCM_RIGHTS"));
+    }
+
+    #[test]
+    fn failed_or_descriptor_free_calls_keep_the_trace_complete() {
+        for call in [
+            "io_uring_setup(4, {flags=0}) = -1 EPERM (Operation not permitted)",
+            "io_uring_enter(4, 0, 0, 0, NULL, 8) = -1 EBADF (Bad file descriptor)",
+            "io_uring_register(4, IORING_REGISTER_BUFFERS, NULL, 0) = -1 EFAULT (Bad address)",
+            r#"open_by_handle_at(-100, {handle_bytes=4, handle_type=8, f_handle="\x00"}, O_RDONLY) = -1 EPERM (Operation not permitted)"#,
+            "pidfd_getfd(4<anon_inode:[pidfd]>, 5</x>, 0) = -1 EPERM (Operation not permitted)",
+            "recvmsg(4<socket:[1]>, {msg_namelen=110}, 0) = -1 EAGAIN (Resource temporarily unavailable)",
+            "recvmsg(4<socket:[1]>, {msg_namelen=110}, 0) = ? ERESTARTSYS (To be restarted if SA_RESTART is set)",
+            "wait4(-1, 0x7ffe, 0, NULL) = ? ERESTARTSYS (To be restarted if SA_RESTART is set)",
+            "recvmmsg(4<socket:[1]>, 0x7ffe, 1, MSG_DONTWAIT, NULL) = 0 (Timeout)",
+            // A payload that spells the marker is data, not ancillary descriptors.
+            r#"recvmsg(4<socket:[1]>, {msg_name=NULL, msg_namelen=0, msg_iov=[{iov_base="cmsg_type=SCM_RIGHTS \"", iov_len=99}], msg_iovlen=1, msg_controllen=0, msg_flags=0}, 0)       = 9"#,
+            r#"recvmsg(4<socket:[1]>, {msg_name=NULL, msg_namelen=0, msg_iov=[{iov_base="x"..., iov_len=9999}], msg_iovlen=1, msg_control=[{cmsg_len=28, cmsg_level=SOL_SOCKET, cmsg_type=SCM_CREDENTIALS, cmsg_data={pid=1, uid=1, gid=1}}], msg_controllen=32, msg_flags=0}, 0) = 9999"#,
+            // The root thread was blocked in a receive when a sibling ended the process.
+            "7 recvmsg(4<socket:[1]> <unfinished ...>) = ?",
+        ] {
+            let line = if call.starts_with("7 ") {
+                call.to_owned()
+            } else {
+                format!("7 {call}")
+            };
+            assert_eq!(import_calls("seen", &line).error, None, "{call}");
+        }
+    }
+
+    #[test]
+    fn deleted_suffix_is_a_name_only_when_the_tracked_state_agrees() {
+        let tmp = std::env::temp_dir().join(format!("skiptrace-del-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("e (deleted)")).unwrap();
+        std::fs::create_dir_all(tmp.join("e")).unwrap();
+        std::fs::write(tmp.join("e (deleted)/f"), "x").unwrap();
+        let repo = Repository::new(&tmp, ["e (deleted)/f".into()]).unwrap();
+        let root = repo.root().display().to_string();
+        let run = |calls: &str| {
+            let calls = calls.replace("ROOT", &root);
+            import(
+                &repo,
+                Path::new("."),
+                &format!(
+                    "7 execve(\"/bin/sh\", [\"sh\"], 0x0) = 0\n{calls}\n7 +++ exited with 0 +++\n"
+                ),
+            )
+        };
+        let good = run(concat!(
+            "7 openat(AT_FDCWD<ROOT>, \"e (deleted)\", O_RDONLY) = 3<ROOT/e (deleted)>\n",
+            "7 openat(3<ROOT/e (deleted)>, \"f\", O_RDONLY) = 4<ROOT/e (deleted)/f>\n",
+            "7 chdir(\"e (deleted)\") = 0\n",
+            "7 openat(AT_FDCWD<ROOT/e (deleted)>, \"f\", O_RDONLY) = 5<ROOT/e (deleted)/f>",
+        ));
+        assert_eq!(good.error, None);
+        assert!(good.paths.contains("e (deleted)/f"));
+
+        for calls in [
+            // `e` was opened (or entered) and then removed; its marker must not
+            // resolve to the unrelated directory that really has this name.
+            "7 openat(AT_FDCWD<ROOT>, \"e\", O_RDONLY) = 3<ROOT/e>\n7 openat(3<ROOT/e (deleted)>, \"f\", O_RDONLY) = 4",
+            "7 chdir(\"e\") = 0\n7 openat(AT_FDCWD<ROOT/e (deleted)>, \"f\", O_RDONLY) = 4",
+            "7 openat(AT_FDCWD<ROOT/gone (deleted)>, \"f\", O_RDONLY) = 4",
+            "7 openat(3<ROOT/e>(deleted), \"f\", O_RDONLY) = 4",
+        ] {
+            assert!(run(calls).error.is_some(), "{calls}");
+        }
+        std::fs::remove_dir_all(&tmp).ok();
     }
 
     #[test]

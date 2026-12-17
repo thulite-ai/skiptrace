@@ -1,36 +1,48 @@
 #![forbid(unsafe_code)]
 use skiptrace::{
-    AuditOptions, External, GlobDialect, JobSpec, Observation, Policy, Report, Repository, Result,
-    Rules, Selector, WorkflowEvent, audit_with_options,
-    evidence::{EvidenceMeta, to_sarif, to_thulite_evidence_v1},
-    extract_github_workflow, observation_lines, trace,
+    AuditOptions, External, GlobDialect, JobSpec, Observation, Policy, PredicateQuantifier, Report,
+    Repository, Result, Rules, Selector, WorkflowEvent, audit_with_options, blind_spots,
+    evidence::{EvidenceMeta, Subject, blind_spots_evidence, to_sarif, to_thulite_evidence_v1},
+    extract_dorny_filters, extract_github_workflow, observation_lines, trace,
 };
 use std::{
-    collections::BTreeMap,
-    env, fs,
+    collections::{BTreeMap, BTreeSet},
+    env,
+    ffi::OsString,
+    fs,
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
+    process::{Command, ExitCode, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-const STRACE_FILTER: &str = "trace=?open,openat,?openat2,?stat,?stat64,?lstat,?lstat64,newfstatat,?fstatat64,?statx,?access,faccessat,?faccessat2,?readlink,readlinkat,statfs,execve,?execveat,clone,?clone3,?fork,?vfork,chdir,fchdir,close,?close_range,dup,?dup2,dup3,fcntl,?fcntl64,getcwd,wait4,waitid,exit,exit_group,chroot,pivot_root,setns,unshare,mount,?move_mount,umount2";
+const STRACE_FILTER: &str = "trace=?open,openat,?openat2,?stat,?stat64,?lstat,?lstat64,newfstatat,?fstatat64,?statx,?access,faccessat,?faccessat2,?readlink,readlinkat,statfs,execve,?execveat,clone,?clone3,?fork,?vfork,chdir,fchdir,close,?close_range,dup,?dup2,dup3,fcntl,?fcntl64,getcwd,wait4,waitid,exit,exit_group,chroot,pivot_root,setns,unshare,mount,?move_mount,umount2,?io_uring_setup,?io_uring_enter,?io_uring_register,?open_by_handle_at,?pidfd_getfd,recvmsg,?recvmmsg,?recvmmsg_time64";
 
 const HELP: &str = "skiptrace run --repo DIR --job ID [--revision REV] [--feature NAME]...
-              [--rules FILE | --github-workflow FILE | --selector-cmd EXECUTABLE]
+              [--rules FILE | --github-workflow FILE | --dorny-filters FILE |
+               --selector-cmd EXECUTABLE] [--dorny-quantifier some|every]
               [--out JSONL] [--keep-trace FILE] [--glob-dialect default|github]
               [--workflow-event push|pull_request] [--base-rules FILE]
               [--strict] [--require-job JOB[=FEATURE,...]]... [--min-paths N]
               [--allow-nonzero-root] [--ghosts] [--fail-on-ghosts]
-              [--explain] [--suggest] [--json] [--evidence FILE] [--sarif FILE]
+              [--explain] [--suggest] [--blind-spots] [--json]
+              [--evidence FILE] [--sarif FILE]
               -- CMD [ARGS...]
 skiptrace observe --repo DIR --trace FILE --job ID --revision REV
                   [--feature NAME]... [--allow-nonzero-root] [--ghosts] [--out JSONL]
 skiptrace audit --repo DIR (--observations JSONL | --trace FILE --job ID --revision REV)
-                (--rules FILE | --github-workflow FILE | --selector-cmd EXECUTABLE)
+                (--rules FILE | --github-workflow FILE | --dorny-filters FILE |
+                 --selector-cmd EXECUTABLE) [--dorny-quantifier some|every]
                 [--glob-dialect default|github] [--workflow-event push|pull_request]
                 [--base-rules FILE] [--strict] [--require-job JOB[=FEATURE,...]]...
                 [--min-paths N] [--allow-nonzero-root] [--ghosts] [--fail-on-ghosts]
-                [--explain] [--suggest] [--json] [--evidence FILE] [--sarif FILE]
+                [--explain] [--suggest] [--blind-spots] [--json]
+                [--evidence FILE] [--sarif FILE]
+skiptrace blind-spots --repo DIR
+                (--rules FILE | --github-workflow FILE | --dorny-filters FILE)
+                [--manifest FILE] [--format text|json] [--html FILE]
+                [--evidence FILE] [--fail-on-blind-spots]
+skiptrace extract-rules (--dorny-filters FILE | --github-workflow FILE)
+                [--dorny-quantifier some|every] [--workflow-event EVENT] [--out FILE]
 
 --manifest FILE         UTF-8 tracked paths, one per line (default: git ls-files -z)
 --cwd DIR               initial trace cwd, relative to --repo or absolute (default: repo root)
@@ -38,6 +50,9 @@ skiptrace audit --repo DIR (--observations JSONL | --trace FILE --job ID --revis
 --glob-dialect DIALECT  rule pattern dialect: default or github
 --github-workflow FILE  extract static on.push/on.pull_request paths or paths-ignore
 --workflow-event EVENT  disambiguate workflow trigger: push or pull_request
+--dorny-filters FILE    read dorny/paths-filter groups from a filters file, or from inline
+                        'filters: |' steps of a workflow; a group name acts as the job ID
+--dorny-quantifier Q    predicate-quantifier of a filters file: some (default) or every
 --base-rules FILE       compare OLD rules against NEW rules (newly/previously missed, newly covered)
 --require-job JOB       job that must be observed, or JOB=feat,feat for that feature set
 --min-paths N           minimum unique tracked paths per required job (enforced under --strict)
@@ -47,19 +62,50 @@ skiptrace audit --repo DIR (--observations JSONL | --trace FILE --job ID --revis
 --fail-on-ghosts        exit 1 on uncovered ghost ENOENT probes (implies --ghosts)
 --explain               print matching/negating rule provenance for each miss
 --suggest               compute and replay minimal faithful literal rules with blast radius
+--blind-spots           add tracked files that no job filter selects (never changes the exit)
+--fail-on-blind-spots   exit 1 from blind-spots when a tracked file is selected by no job
+--html FILE             write a self-contained coverage matrix page to FILE
 --evidence FILE         write thulite-evidence-v1 JSON report to FILE
 --sarif FILE            write SARIF 2.1.0 report to FILE (executionSuccessful: false on exit 2)
 --out JSONL             write canonical observation JSONL to FILE
 --keep-trace FILE       preserve raw strace capture at FILE instead of deleting temp trace
+Under run, CMD inherits stdin and stderr. Its stdout goes to stderr when skiptrace itself
+prints a report or JSONL, and stays on stdout for a capture that only writes --out FILE.
 Exit 0: checked inputs covered. 1: selector miss (or ghost miss with --fail-on-ghosts).
 2: inspection error, incomplete trace, or strict evidence gap. Exit 2 wins over a miss.
 Absent observations, incomplete traces and selector misses are reported apart.
 Observations never authorize skipping a job.";
 
+/// Options that only make sense where a selector is audited.
+const AUDIT_ONLY: &[&str] = &[
+    "--strict",
+    "--require-job",
+    "--min-paths",
+    "--explain",
+    "--suggest",
+    "--fail-on-ghosts",
+    "--blind-spots",
+    "--rules",
+    "--github-workflow",
+    "--workflow-event",
+    "--dorny-filters",
+    "--dorny-quantifier",
+    "--glob-dialect",
+    "--base-rules",
+    "--selector-cmd",
+    "--evidence",
+    "--sarif",
+];
+
+/// Options that only the `blind-spots` command takes.
+const MATRIX_ONLY: &[&str] = &["--html", "--format", "--fail-on-blind-spots"];
+
+#[derive(Default)]
 struct Args {
     values: BTreeMap<String, String>,
     features: Vec<String>,
     require: Vec<String>,
+    seen: BTreeSet<String>,
     json: bool,
     strict: bool,
     allow_nonzero_root: bool,
@@ -67,79 +113,39 @@ struct Args {
     fail_on_ghosts: bool,
     explain: bool,
     suggest: bool,
+    blind_spots: bool,
+    fail_on_blind_spots: bool,
 }
 
 impl Args {
     fn parse(mut it: impl Iterator<Item = String>) -> Result<Self> {
-        let mut a = Self {
-            values: BTreeMap::new(),
-            features: Vec::new(),
-            require: Vec::new(),
-            json: false,
-            strict: false,
-            allow_nonzero_root: false,
-            ghosts: false,
-            fail_on_ghosts: false,
-            explain: false,
-            suggest: false,
-        };
+        let mut a = Self::default();
         while let Some(flag) = it.next() {
-            match flag.as_str() {
-                "--json" => {
-                    if a.json {
-                        return Err("duplicate --json".into());
-                    }
-                    a.json = true;
-                    continue;
-                }
-                "--strict" => {
-                    if a.strict {
-                        return Err("duplicate --strict".into());
-                    }
-                    a.strict = true;
-                    continue;
-                }
-                "--allow-nonzero-root" => {
-                    if a.allow_nonzero_root {
-                        return Err("duplicate --allow-nonzero-root".into());
-                    }
-                    a.allow_nonzero_root = true;
-                    continue;
-                }
-                "--ghosts" => {
-                    if a.ghosts {
-                        return Err("duplicate --ghosts".into());
-                    }
-                    a.ghosts = true;
-                    continue;
-                }
-                "--fail-on-ghosts" => {
-                    if a.fail_on_ghosts {
-                        return Err("duplicate --fail-on-ghosts".into());
-                    }
-                    a.fail_on_ghosts = true;
-                    continue;
-                }
-                "--explain" => {
-                    if a.explain {
-                        return Err("duplicate --explain".into());
-                    }
-                    a.explain = true;
-                    continue;
-                }
-                "--suggest" => {
-                    if a.suggest {
-                        return Err("duplicate --suggest".into());
-                    }
-                    a.suggest = true;
-                    continue;
-                }
+            let switch = match flag.as_str() {
+                "--json" => Some(&mut a.json),
+                "--strict" => Some(&mut a.strict),
+                "--allow-nonzero-root" => Some(&mut a.allow_nonzero_root),
+                "--ghosts" => Some(&mut a.ghosts),
+                "--fail-on-ghosts" => Some(&mut a.fail_on_ghosts),
+                "--explain" => Some(&mut a.explain),
+                "--suggest" => Some(&mut a.suggest),
+                "--blind-spots" => Some(&mut a.blind_spots),
+                "--fail-on-blind-spots" => Some(&mut a.fail_on_blind_spots),
                 "--repo" | "--trace" | "--job" | "--revision" | "--feature" | "--cwd"
                 | "--manifest" | "--rules" | "--github-workflow" | "--workflow-event"
-                | "--glob-dialect" | "--base-rules" | "--selector-cmd" | "--observations"
-                | "--require-job" | "--min-paths" | "--out" | "--keep-trace" | "--evidence"
-                | "--sarif" => (),
+                | "--dorny-filters" | "--dorny-quantifier" | "--glob-dialect" | "--base-rules"
+                | "--selector-cmd" | "--observations" | "--require-job" | "--min-paths"
+                | "--out" | "--keep-trace" | "--evidence" | "--sarif" | "--html" | "--format" => {
+                    None
+                }
                 _ => return Err(format!("unexpected argument {flag:?}")),
+            };
+            a.seen.insert(flag.clone());
+            if let Some(switch) = switch {
+                if std::mem::replace(switch, true) {
+                    return Err(format!("duplicate {flag}"));
+                }
+                continue;
             }
             let val = it
                 .next()
@@ -154,6 +160,26 @@ impl Args {
             }
         }
         Ok(a)
+    }
+
+    /// Parse for a mode that works on captures rather than on the whole manifest.
+    fn parse_capture(it: impl Iterator<Item = String>) -> Result<Self> {
+        let args = Self::parse(it)?;
+        if args.given(MATRIX_ONLY) {
+            return Err("--html, --format, and --fail-on-blind-spots apply to blind-spots".into());
+        }
+        Ok(args)
+    }
+
+    fn given(&self, flags: &[&str]) -> bool {
+        flags.iter().any(|flag| self.seen.contains(*flag))
+    }
+
+    fn allow_only(&self, mode: &str, allowed: &[&str]) -> Result<()> {
+        match self.seen.iter().find(|f| !allowed.contains(&f.as_str())) {
+            Some(flag) => Err(format!("{flag} does not apply to {mode}")),
+            None => Ok(()),
+        }
     }
 
     fn take(&mut self, key: &str) -> Result<String> {
@@ -203,8 +229,74 @@ impl Args {
     fn has_selector(&self) -> bool {
         self.values.contains_key("--rules")
             || self.values.contains_key("--github-workflow")
+            || self.values.contains_key("--dorny-filters")
             || self.values.contains_key("--selector-cmd")
     }
+}
+
+/// Reads input files once, so that a receipt digests the bytes that were used.
+#[derive(Default)]
+struct Inputs {
+    subjects: Vec<Subject>,
+}
+
+impl Inputs {
+    fn read(&mut self, role: &str, path: &str) -> Result<String> {
+        let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        self.subjects.push(Subject::new(role, path, &bytes));
+        String::from_utf8(bytes).map_err(|_| format!("{path}: not valid UTF-8"))
+    }
+
+    fn repository(&mut self, args: &mut Args) -> Result<Repository> {
+        let root = args.take("--repo")?;
+        let root = Path::new(&root);
+        if let Some(path) = args.values.remove("--manifest") {
+            let text = self.read("manifest", &path)?;
+            return Repository::new(root, text.lines().map(str::to_owned));
+        }
+        let repo = Repository::git(root)?;
+        let mut listing = String::new();
+        for path in repo.tracked_paths() {
+            listing.push_str(path);
+            listing.push('\0');
+        }
+        self.subjects.push(Subject::new(
+            "manifest",
+            "git ls-files -z",
+            listing.as_bytes(),
+        ));
+        Ok(repo)
+    }
+
+    fn selector_command(&mut self, command: &str, repo_root: &Path) -> Result<()> {
+        let path = if command.contains('/') {
+            repo_root.join(command)
+        } else {
+            env::var_os("PATH")
+                .iter()
+                .flat_map(env::split_paths)
+                .map(|dir| dir.join(command))
+                .find(|path| path.is_file())
+                .ok_or_else(|| format!("selector {command:?} not found on PATH"))?
+        };
+        let bytes = fs::read(&path).map_err(|e| format!("selector {command:?}: {e}"))?;
+        self.subjects
+            .push(Subject::new("selector_cmd", command, &bytes));
+        Ok(())
+    }
+}
+
+/// `strace -o` runs its argument as a shell command when it starts with `!` or
+/// `|`. Refuse such a path, and pass every other one as an absolute path.
+fn trace_output_path(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().as_encoded_bytes().starts_with(b"!")
+        || path.as_os_str().as_encoded_bytes().starts_with(b"|")
+    {
+        return Err(format!(
+            "refusing trace path {path:?}: strace runs an output path that starts with '!' or '|' as a command"
+        ));
+    }
+    std::path::absolute(path).map_err(|e| format!("trace path {path:?}: {e}"))
 }
 
 struct TempTrace {
@@ -218,7 +310,9 @@ impl TempTrace {
         let dir = env::temp_dir();
         for _ in 0..64 {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!("skiptrace-run-{}-{n}.trace", std::process::id()));
+            let path = trace_output_path(
+                &dir.join(format!("skiptrace-run-{}-{n}.trace", std::process::id())),
+            )?;
             let mut opts = fs::OpenOptions::new();
             opts.write(true).create_new(true);
             #[cfg(unix)]
@@ -254,10 +348,6 @@ impl Drop for TempTrace {
             let _ = fs::remove_file(&self.path);
         }
     }
-}
-
-fn read(path: &str) -> Result<String> {
-    fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
 }
 
 fn write_output(path: &str, contents: &str) -> Result<()> {
@@ -313,148 +403,202 @@ fn default_revision(repo_root: &Path) -> String {
 struct BuiltSelector {
     selector: Box<dyn Selector>,
     base_selector: Option<Box<dyn Selector>>,
-    selector_kind: String,
-    glob_dialect: Option<String>,
+    selector_kind: &'static str,
+    glob_dialect: Option<GlobDialect>,
 }
 
-fn build_selector(args: &mut Args, repo_root: &Path) -> Result<BuiltSelector> {
-    let rules_path = args.values.remove("--rules");
-    let workflow_path = args.values.remove("--github-workflow");
-    let selector_cmd = args.values.remove("--selector-cmd");
-    let dialect_raw = args.values.remove("--glob-dialect");
-    let event_raw = args.values.remove("--workflow-event");
-    let base_rules_path = args.values.remove("--base-rules");
+impl BuiltSelector {
+    fn from_args(args: &mut Args, repo_root: &Path, inputs: &mut Inputs) -> Result<Self> {
+        const SOURCES: [&str; 4] = [
+            "--rules",
+            "--github-workflow",
+            "--dorny-filters",
+            "--selector-cmd",
+        ];
+        let mut sources = SOURCES
+            .iter()
+            .filter_map(|flag| Some((*flag, args.values.remove(*flag)?)));
+        let (source, path) = sources.next().ok_or(
+            "missing selector (--rules, --github-workflow, --dorny-filters, or --selector-cmd)",
+        )?;
+        if sources.next().is_some() {
+            return Err(
+                "pass only one of --rules, --github-workflow, --dorny-filters, or --selector-cmd"
+                    .into(),
+            );
+        }
+        let event = args
+            .values
+            .remove("--workflow-event")
+            .map(|raw| WorkflowEvent::parse(&raw))
+            .transpose()?;
+        let quantifier = args
+            .values
+            .remove("--dorny-quantifier")
+            .map(|raw| PredicateQuantifier::parse(&raw))
+            .transpose()?;
+        let dialect = args
+            .values
+            .remove("--glob-dialect")
+            .map(|raw| GlobDialect::parse(&raw))
+            .transpose()?;
+        if event.is_some() && source != "--github-workflow" {
+            return Err("--workflow-event requires --github-workflow".into());
+        }
+        if quantifier.is_some() && source != "--dorny-filters" {
+            return Err("--dorny-quantifier requires --dorny-filters".into());
+        }
+        if dialect.is_some() && !matches!(source, "--rules" | "--github-workflow") {
+            return Err("--glob-dialect applies to --rules or --github-workflow".into());
+        }
 
-    let count = usize::from(rules_path.is_some())
-        + usize::from(workflow_path.is_some())
-        + usize::from(selector_cmd.is_some());
-    if count == 0 {
-        return Err("missing selector (--rules, --github-workflow, or --selector-cmd)".into());
-    }
-    if count > 1 {
-        return Err("pass only one of --rules, --github-workflow, or --selector-cmd".into());
-    }
-
-    if event_raw.is_some() && workflow_path.is_none() {
-        return Err("--workflow-event requires --github-workflow".into());
-    }
-    if dialect_raw.is_some() && selector_cmd.is_some() {
-        return Err("--glob-dialect applies to --rules or --github-workflow".into());
-    }
-
-    let explicit_dialect = match dialect_raw {
-        Some(raw) => Some(GlobDialect::parse(&raw)?),
-        None => None,
-    };
-
-    let (selector, active_dialect, selector_kind): (
-        Box<dyn Selector>,
-        Option<GlobDialect>,
-        String,
-    ) = if let Some(path) = rules_path {
-        let dialect = explicit_dialect.unwrap_or(GlobDialect::Default);
-        (
-            Box::new(Rules::parse_with_dialect(&read(&path)?, dialect)?),
-            Some(dialect),
-            String::from("rules"),
-        )
-    } else if let Some(path) = workflow_path {
-        let dialect = explicit_dialect.unwrap_or(GlobDialect::Github);
-        let event = match event_raw {
-            Some(raw) => Some(WorkflowEvent::parse(&raw)?),
+        let (selector, selector_kind, glob_dialect): (Box<dyn Selector>, _, _) = match source {
+            "--rules" => {
+                let dialect = dialect.unwrap_or_default();
+                let rules = Rules::parse_with_dialect(&inputs.read("rules", &path)?, dialect)?;
+                (Box::new(rules), "rules", Some(dialect))
+            }
+            "--github-workflow" => {
+                let dialect = dialect.unwrap_or(GlobDialect::Github);
+                let text = inputs.read("github_workflow", &path)?;
+                let rules = extract_github_workflow(&text, event, dialect)?;
+                (Box::new(rules), "github-workflow", Some(dialect))
+            }
+            "--dorny-filters" => {
+                let rules =
+                    extract_dorny_filters(&inputs.read("dorny_filters", &path)?, quantifier)?;
+                let dialect = rules.dialect();
+                (Box::new(rules), "dorny-filters", Some(dialect))
+            }
+            _ => {
+                if args.values.contains_key("--evidence") {
+                    inputs.selector_command(&path, repo_root)?;
+                }
+                (
+                    Box::new(External::new(path, repo_root)),
+                    "selector-cmd",
+                    None,
+                )
+            }
+        };
+        let base_selector: Option<Box<dyn Selector>> = match args.values.remove("--base-rules") {
+            Some(path) => Some(Box::new(Rules::parse_with_dialect(
+                &inputs.read("base_rules", &path)?,
+                glob_dialect.unwrap_or_default(),
+            )?)),
             None => None,
         };
-        (
-            Box::new(extract_github_workflow(&read(&path)?, event, dialect)?),
-            Some(dialect),
-            String::from("github-workflow"),
-        )
-    } else {
-        let cmd = selector_cmd.unwrap();
-        (
-            Box::new(External::new(cmd, repo_root)),
-            None,
-            String::from("selector-cmd"),
-        )
-    };
+        Ok(Self {
+            selector,
+            base_selector,
+            selector_kind,
+            glob_dialect,
+        })
+    }
 
-    let base_selector: Option<Box<dyn Selector>> = if let Some(path) = base_rules_path {
-        let dialect = active_dialect.unwrap_or(GlobDialect::Default);
-        Some(Box::new(Rules::parse_with_dialect(&read(&path)?, dialect)?))
-    } else {
-        None
-    };
+    fn rules(&self, purpose: &str) -> Result<&Rules> {
+        self.selector.as_rules().ok_or_else(|| {
+            format!("{purpose} requires --rules, --github-workflow, or --dorny-filters")
+        })
+    }
 
-    Ok(BuiltSelector {
-        selector,
-        base_selector,
-        selector_kind,
-        glob_dialect: active_dialect.map(|d| d.as_str().to_owned()),
-    })
+    fn meta(&self, command: &str, inputs: Inputs, strace_version: Option<String>) -> EvidenceMeta {
+        EvidenceMeta {
+            command: command.into(),
+            subjects: inputs.subjects,
+            strace_version,
+            selector_kind: Some(self.selector_kind.into()),
+            glob_dialect: self.glob_dialect.map(|d| d.as_str().into()),
+        }
+    }
 }
 
-fn finish_audit(
-    repo: &Repository,
-    runs: &[Observation],
-    malformed: Vec<String>,
-    issue: Option<String>,
-    args: &mut Args,
+/// Everything an audit needs from the command line, checked before any capture.
+struct AuditPlan {
+    built: BuiltSelector,
+    policy: Policy,
+    evidence_path: Option<String>,
+    sarif_path: Option<String>,
     strace_version: Option<String>,
-) -> Result<u8> {
-    let built = build_selector(args, repo.root())?;
-    let evidence_path = args.values.remove("--evidence");
-    let sarif_path = args.values.remove("--sarif");
-    let policy = args.policy()?;
-    args.done()?;
+    flags: Args,
+}
 
-    let audit_opts = AuditOptions {
-        check_ghosts: args.ghosts || args.fail_on_ghosts,
-        fail_on_ghosts: args.fail_on_ghosts,
-        explain: args.explain,
-        suggest: args.suggest,
-        base_selector: built.base_selector.as_deref(),
-    };
-
-    let mut report = if runs.is_empty() && !malformed.is_empty() {
-        let mut r = Report::default();
-        r.check_ghosts = audit_opts.check_ghosts;
-        r.fail_on_ghosts = audit_opts.fail_on_ghosts;
-        r.explain = audit_opts.explain;
-        r
-    } else {
-        audit_with_options(repo, runs, built.selector.as_ref(), &audit_opts)
-    };
-    report.unknown_traces += malformed.len();
-    report.errors.extend(malformed);
-    if let Some(e) = issue {
-        report.errors.push(e);
-    }
-    report.apply_policy(runs, &policy);
-
-    if let Some(path) = evidence_path {
-        let meta = EvidenceMeta {
-            strace_version,
-            selector_kind: Some(built.selector_kind),
-            glob_dialect: built.glob_dialect,
-        };
-        write_output(
-            &path,
-            &format!("{}\n", to_thulite_evidence_v1(&report, &meta)),
-        )?;
-    }
-    if let Some(path) = sarif_path {
-        write_output(&path, &format!("{}\n", to_sarif(&report)))?;
-    }
-
-    println!(
-        "{}",
-        if args.json {
-            report.to_json()
-        } else {
-            report.text()
+impl AuditPlan {
+    fn from_args(mut args: Args, repo: &Repository, inputs: &mut Inputs) -> Result<Self> {
+        let built = BuiltSelector::from_args(&mut args, repo.root(), inputs)?;
+        if args.blind_spots {
+            built.rules("--blind-spots")?;
         }
-    );
-    Ok(report.exit_code())
+        let evidence_path = args.values.remove("--evidence");
+        let sarif_path = args.values.remove("--sarif");
+        let policy = args.policy()?;
+        args.done()?;
+        Ok(Self {
+            built,
+            policy,
+            evidence_path,
+            sarif_path,
+            strace_version: None,
+            flags: args,
+        })
+    }
+
+    fn finish(
+        &self,
+        command: &str,
+        repo: &Repository,
+        runs: &[Observation],
+        unknown: Vec<String>,
+        issue: Option<String>,
+        inputs: Inputs,
+    ) -> Result<u8> {
+        let flags = &self.flags;
+        let options = AuditOptions {
+            check_ghosts: flags.ghosts || flags.fail_on_ghosts,
+            fail_on_ghosts: flags.fail_on_ghosts,
+            explain: flags.explain,
+            suggest: flags.suggest,
+            base_selector: self.built.base_selector.as_deref(),
+        };
+        let mut report = if runs.is_empty() && !unknown.is_empty() {
+            let mut r = Report::default();
+            r.check_ghosts = options.check_ghosts;
+            r.fail_on_ghosts = options.fail_on_ghosts;
+            r.explain = options.explain;
+            r
+        } else {
+            audit_with_options(repo, runs, self.built.selector.as_ref(), &options)
+        };
+        report.unknown_traces += unknown.len();
+        report.errors.extend(unknown);
+        report.errors.extend(issue);
+        report.apply_policy(runs, &self.policy);
+        if flags.blind_spots {
+            report.blind_spots = Some(blind_spots(repo, self.built.rules("--blind-spots")?)?);
+        }
+
+        if let Some(path) = &self.evidence_path {
+            let meta = self
+                .built
+                .meta(command, inputs, self.strace_version.clone());
+            write_output(
+                path,
+                &format!("{}\n", to_thulite_evidence_v1(&report, &meta)),
+            )?;
+        }
+        if let Some(path) = &self.sarif_path {
+            write_output(path, &format!("{}\n", to_sarif(&report)))?;
+        }
+        println!(
+            "{}",
+            if flags.json {
+                report.to_json()
+            } else {
+                report.text()
+            }
+        );
+        Ok(report.exit_code())
+    }
 }
 
 fn run_capture(raw_args: Vec<String>) -> Result<u8> {
@@ -467,14 +611,14 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
         return Err("missing command after --".into());
     }
 
-    let mut args = Args::parse(flag_args.into_iter())?;
-    let root = args.take("--repo")?;
-    let repo = if let Some(m) = args.values.remove("--manifest") {
-        Repository::new(Path::new(&root), read(&m)?.lines().map(str::to_owned))?
-    } else {
-        Repository::git(Path::new(&root))?
-    };
-
+    let mut args = Args::parse_capture(flag_args.into_iter())?;
+    let keep_trace = args
+        .values
+        .remove("--keep-trace")
+        .map(|path| trace_output_path(Path::new(&path)))
+        .transpose()?;
+    let mut inputs = Inputs::default();
+    let repo = inputs.repository(&mut args)?;
     let job_id = args.take("--job")?;
     let revision = args
         .values
@@ -482,28 +626,29 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
         .unwrap_or_else(|| default_revision(repo.root()));
     let cwd = args.values.remove("--cwd").unwrap_or_else(|| ".".into());
     let out_path = args.values.remove("--out");
-    let keep_trace = args.values.remove("--keep-trace");
-    let will_audit = args.has_selector();
+    let feature_set = std::mem::take(&mut args.features);
+    let import_options = trace::ImportOptions {
+        allow_nonzero_root: args.allow_nonzero_root,
+        capture_ghosts: args.ghosts || args.fail_on_ghosts,
+    };
 
-    if !will_audit
-        && (args.strict
-            || !args.require.is_empty()
-            || args.values.contains_key("--min-paths")
-            || args.explain
-            || args.suggest
-            || args.fail_on_ghosts
-            || args.values.contains_key("--base-rules")
-            || args.values.contains_key("--glob-dialect")
-            || args.values.contains_key("--workflow-event")
-            || args.values.contains_key("--evidence")
-            || args.values.contains_key("--sarif"))
-    {
-        return Err("audit options require --rules, --github-workflow, or --selector-cmd".into());
-    }
+    // Reject a bad filter or option before spending a whole run on it.
+    let plan = if args.has_selector() {
+        Some(AuditPlan::from_args(args, &repo, &mut inputs)?)
+    } else if args.given(AUDIT_ONLY) {
+        return Err(
+            "audit options require --rules, --github-workflow, --dorny-filters, or --selector-cmd"
+                .into(),
+        );
+    } else {
+        args.done()?;
+        None
+    };
 
     let strace_version = detect_strace_version()?;
+    let kept = keep_trace.is_some();
     let trace_file = match keep_trace {
-        Some(path) => TempTrace::keep(PathBuf::from(path)),
+        Some(path) => TempTrace::keep(path),
         None => TempTrace::create_private()?,
     };
     let workdir = repo
@@ -512,77 +657,68 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
         .canonicalize()
         .map_err(|e| format!("initial cwd: {e}"))?;
 
-    let output = Command::new("strace")
+    // Nothing the command prints is held in memory. Its stdout moves to stderr
+    // only when this process writes a report or JSONL to its own stdout.
+    let command_stdout = if plan.is_some() || out_path.is_none() {
+        Stdio::from(std::io::stderr())
+    } else {
+        Stdio::inherit()
+    };
+    let status = Command::new("strace")
         .current_dir(&workdir)
         .args(["-f", "-y", "-s", "4096", "-e", STRACE_FILTER, "-o"])
         .arg(&trace_file.path)
         .arg("--")
-        .arg(&cmd_args[0])
-        .args(&cmd_args[1..])
-        .output()
+        .args(cmd_args)
+        .stdout(command_stdout)
+        .status()
         .map_err(|e| format!("launch strace: {e}"))?;
 
     let raw_trace = fs::read_to_string(&trace_file.path)
         .map_err(|e| format!("read trace {}: {e}", trace_file.path.display()))?;
-
-    let capture_ghosts = args.ghosts || args.fail_on_ghosts;
-    let capture = trace::import_with_options(
-        &repo,
-        Path::new(&cwd),
-        &raw_trace,
-        &trace::ImportOptions {
-            allow_nonzero_root: args.allow_nonzero_root,
-            capture_ghosts,
-        },
-    );
+    let capture = trace::import_with_options(&repo, Path::new(&cwd), &raw_trace, &import_options);
 
     let mut issue = capture.error;
-    if !output.status.success() && !args.allow_nonzero_root {
-        let stderr_tail = String::from_utf8_lossy(&output.stderr);
-        let stderr_trimmed = stderr_tail.trim();
-        let detail = if stderr_trimmed.is_empty() {
-            format!("command {:?} exited with {}", cmd_args[0], output.status)
-        } else {
-            format!(
-                "command {:?} exited with {}: {stderr_trimmed}",
-                cmd_args[0], output.status
-            )
-        };
-        if let Some(prev) = issue {
-            issue = Some(format!("{prev}; {detail}"));
-        } else {
-            issue = Some(detail);
-        }
+    if !status.success() && !import_options.allow_nonzero_root {
+        let detail = format!("command {:?} exited with {status}", cmd_args[0]);
+        issue = Some(match issue {
+            Some(prev) => format!("{prev}; {detail}"),
+            None => detail,
+        });
     }
 
     let obs = Observation {
         revision,
         job_id,
-        feature_set: std::mem::take(&mut args.features),
+        feature_set,
         observed_paths: capture.paths.into_iter().collect(),
         ghost_paths: capture.ghost_paths.into_iter().collect(),
         trace_complete: issue.is_none(),
     };
     obs.validate()?;
-
+    let row = format!("{}\n", obs.to_json());
     if let Some(path) = &out_path {
-        write_output(path, &format!("{}\n", obs.to_json()))?;
+        write_output(path, &row)?;
     }
 
-    if will_audit {
-        return finish_audit(
-            &repo,
-            &[obs],
-            Vec::new(),
-            issue,
-            &mut args,
-            Some(strace_version),
-        );
+    if let Some(mut plan) = plan {
+        plan.strace_version = Some(strace_version);
+        // A temporary trace holds process IDs and is gone afterwards, so the
+        // receipt binds the observation derived from it.
+        inputs
+            .subjects
+            .push(Subject::new("observation", "jsonl", row.as_bytes()));
+        if kept {
+            inputs.subjects.push(Subject::new(
+                "trace",
+                &trace_file.path.to_string_lossy(),
+                raw_trace.as_bytes(),
+            ));
+        }
+        return plan.finish("run", &repo, &[obs], Vec::new(), issue, inputs);
     }
-
-    args.done()?;
     if out_path.is_none() {
-        println!("{}", obs.to_json());
+        print!("{row}");
     }
     if let Some(e) = issue {
         eprintln!("unknown: {e}");
@@ -591,71 +727,133 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
     Ok(0)
 }
 
+fn blind_spots_report(mut args: Args) -> Result<u8> {
+    args.allow_only(
+        "blind-spots",
+        &[
+            "--repo",
+            "--manifest",
+            "--rules",
+            "--github-workflow",
+            "--workflow-event",
+            "--dorny-filters",
+            "--dorny-quantifier",
+            "--glob-dialect",
+            "--format",
+            "--json",
+            "--html",
+            "--evidence",
+            "--fail-on-blind-spots",
+        ],
+    )?;
+    let json = match args.values.remove("--format").as_deref() {
+        None => args.json,
+        Some("json") => true,
+        Some("text") if !args.json => false,
+        Some(other) => {
+            return Err(format!(
+                "invalid --format {other:?} (expected 'text' or 'json')"
+            ));
+        }
+    };
+    let mut inputs = Inputs::default();
+    let repo = inputs.repository(&mut args)?;
+    let html_path = args.values.remove("--html");
+    let built = BuiltSelector::from_args(&mut args, repo.root(), &mut inputs)?;
+    let evidence_path = args.values.remove("--evidence");
+    args.done()?;
+
+    let matrix = blind_spots(&repo, built.rules("blind-spots")?)?;
+    if let Some(path) = html_path {
+        let html = matrix.to_html();
+        write_output(&path, &html)?;
+        inputs
+            .subjects
+            .push(Subject::new("html_report", &path, html.as_bytes()));
+    }
+    if let Some(path) = evidence_path {
+        let meta = built.meta("blind-spots", inputs, None);
+        let text = blind_spots_evidence(&matrix, args.fail_on_blind_spots, &meta);
+        write_output(&path, &format!("{text}\n"))?;
+    }
+    println!(
+        "{}",
+        if json {
+            matrix.to_json()
+        } else {
+            matrix.text()
+        }
+    );
+    Ok(u8::from(
+        args.fail_on_blind_spots && matrix.blind_count() > 0,
+    ))
+}
+
+fn extract_rules(mut args: Args) -> Result<u8> {
+    args.allow_only(
+        "extract-rules",
+        &[
+            "--dorny-filters",
+            "--dorny-quantifier",
+            "--github-workflow",
+            "--workflow-event",
+            "--out",
+        ],
+    )?;
+    let out_path = args.values.remove("--out");
+    let built = BuiltSelector::from_args(&mut args, Path::new("."), &mut Inputs::default())?;
+    args.done()?;
+    let rules = built.rules("extract-rules")?;
+    let text = format!(
+        "# extracted by skiptrace from {} (read with --glob-dialect {})\n{}",
+        built.selector_kind,
+        rules.dialect().as_str(),
+        rules.to_rules_text()
+    );
+    match out_path {
+        Some(path) => write_output(&path, &text)?,
+        None => print!("{text}"),
+    }
+    Ok(0)
+}
+
 fn run(mut it: impl Iterator<Item = String>) -> Result<u8> {
     let mode = it.next().ok_or(HELP)?;
-    if matches!(mode.as_str(), "--help" | "-h" | "help") {
-        println!("{HELP}");
-        return Ok(0);
+    match mode.as_str() {
+        "--help" | "-h" | "help" => {
+            println!("{HELP}");
+            return Ok(0);
+        }
+        "run" => return run_capture(it.collect()),
+        "blind-spots" | "--blind-spots" => return blind_spots_report(Args::parse(it)?),
+        "extract-rules" => return extract_rules(Args::parse(it)?),
+        "observe" | "audit" => (),
+        _ => return Err(HELP.into()),
     }
-    if mode == "run" {
-        return run_capture(it.collect());
-    }
-    if !matches!(mode.as_str(), "observe" | "audit") {
-        return Err(HELP.into());
-    }
-    let mut args = Args::parse(it)?;
-    if mode == "observe"
-        && (args.strict
-            || !args.require.is_empty()
-            || args.explain
-            || args.suggest
-            || args.fail_on_ghosts
-            || args.values.contains_key("--min-paths")
-            || args.values.contains_key("--rules")
-            || args.values.contains_key("--github-workflow")
-            || args.values.contains_key("--workflow-event")
-            || args.values.contains_key("--glob-dialect")
-            || args.values.contains_key("--base-rules")
-            || args.values.contains_key("--selector-cmd")
-            || args.values.contains_key("--evidence")
-            || args.values.contains_key("--sarif"))
-    {
+    let mut args = Args::parse_capture(it)?;
+    if mode == "observe" && args.given(AUDIT_ONLY) {
         return Err("--strict, --require-job, and audit options apply to audit".into());
     }
-    let root = args.take("--repo")?;
-    let repo = if let Some(m) = args.values.remove("--manifest") {
-        Repository::new(Path::new(&root), read(&m)?.lines().map(str::to_owned))?
-    } else {
-        Repository::git(Path::new(&root))?
+    let mut inputs = Inputs::default();
+    let repo = inputs.repository(&mut args)?;
+    let import_options = trace::ImportOptions {
+        allow_nonzero_root: args.allow_nonzero_root,
+        capture_ghosts: args.ghosts || args.fail_on_ghosts,
     };
     let mut issue = None;
     let mut malformed = Vec::new();
-    let capture_ghosts = args.ghosts || args.fail_on_ghosts;
     let runs = if mode == "audit"
         && let Some(path) = args.values.remove("--observations")
     {
-        let input = read(&path)?;
+        let input = inputs.read("observations", &path)?;
         observation_lines(&input)
-            .filter_map(|row| match row {
-                Ok(run) => Some(run),
-                Err(e) => {
-                    malformed.push(e);
-                    None
-                }
-            })
+            .filter_map(|row| row.map_err(|e| malformed.push(e)).ok())
             .collect()
     } else {
-        let raw = read(&args.take("--trace")?)?;
+        let path = args.take("--trace")?;
+        let raw = inputs.read("trace", &path)?;
         let cwd = args.values.remove("--cwd").unwrap_or_else(|| ".".into());
-        let capture = trace::import_with_options(
-            &repo,
-            Path::new(&cwd),
-            &raw,
-            &trace::ImportOptions {
-                allow_nonzero_root: args.allow_nonzero_root,
-                capture_ghosts,
-            },
-        );
+        let capture = trace::import_with_options(&repo, Path::new(&cwd), &raw, &import_options);
         issue = capture.error;
         let obs = Observation {
             revision: args.take("--revision")?,
@@ -682,18 +880,45 @@ fn run(mut it: impl Iterator<Item = String>) -> Result<u8> {
         }
         return Ok(0);
     }
-    finish_audit(&repo, &runs, malformed, issue, &mut args, None)
+    let plan = AuditPlan::from_args(args, &repo, &mut inputs)?;
+    plan.finish("audit", &repo, &runs, malformed, issue, inputs)
+}
+
+/// The value after `flag`, read from arguments that may not parse as a whole.
+fn requested_path(args: &[OsString], flag: &str) -> Option<String> {
+    let at = args.iter().position(|arg| arg == flag)?;
+    let value = args.get(at + 1)?.to_str()?;
+    (!value.is_empty() && !value.starts_with("--")).then(|| value.to_owned())
+}
+
+/// Replace requested receipts with an `unknown` verdict when no report exists,
+/// so that a result from an earlier run cannot stand in for this one.
+fn write_failure_receipts(command: &str, args: &[OsString], report: &Report) {
+    let meta = EvidenceMeta {
+        command: command.into(),
+        ..EvidenceMeta::default()
+    };
+    for (flag, text) in [
+        ("--evidence", to_thulite_evidence_v1(report, &meta)),
+        ("--sarif", to_sarif(report)),
+    ] {
+        if let Some(path) = requested_path(args, flag)
+            && let Err(e) = write_output(&path, &format!("{text}\n"))
+        {
+            eprintln!("skiptrace: {e}");
+        }
+    }
 }
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let json = args
-        .first()
-        .is_some_and(|mode| mode == "audit" || mode == "run")
-        && args
-            .iter()
-            .take_while(|arg| *arg != "--")
-            .any(|arg| arg == "--json");
+    let command = match args.first().and_then(|mode| mode.to_str()) {
+        Some("--blind-spots") => "blind-spots",
+        Some(mode @ ("audit" | "run" | "blind-spots")) => mode,
+        _ => "",
+    }
+    .to_owned();
+    let own: Vec<OsString> = args.iter().take_while(|a| *a != "--").cloned().collect();
     let parsed = args
         .into_iter()
         .map(|s| {
@@ -704,14 +929,38 @@ fn main() -> ExitCode {
     match parsed.and_then(|v| run(v.into_iter())) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            if json {
-                let mut report = Report::default();
-                report.errors.push(e);
+            let mut report = Report::default();
+            report.errors.push(e);
+            if !command.is_empty() {
+                write_failure_receipts(&command, &own, &report);
+            }
+            if matches!(command.as_str(), "audit" | "run") && own.iter().any(|a| a == "--json") {
                 println!("{}", report.to_json());
             } else {
-                eprintln!("skiptrace: {e}");
+                eprintln!("skiptrace: {}", report.errors[0]);
             }
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strace_output_never_starts_a_command() {
+        for bad in ["!touch x", "|cat", "!", "|"] {
+            assert!(trace_output_path(Path::new(bad)).is_err(), "{bad}");
+        }
+        for good in ["kept.trace", "./!odd", "dir/|odd", "/tmp/!odd"] {
+            let path = trace_output_path(Path::new(good)).unwrap();
+            assert!(path.is_absolute(), "{good}");
+        }
+    }
+
+    #[test]
+    fn manual_capture_docs_carry_the_whole_filter() {
+        assert!(include_str!("../README.md").contains(STRACE_FILTER));
     }
 }
