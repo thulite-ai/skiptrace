@@ -614,7 +614,14 @@ impl AuditPlan {
             report.blind_spots = Some(blind_spots(repo, self.built.rules("--blind-spots")?)?);
         }
         if let Some(path) = &self.html_path {
-            let html = report.to_html(repo, self.built.selector.as_rules());
+            let current = self.built.selector.as_rules();
+            let html = match (
+                current,
+                self.built.base_selector.as_ref().and_then(|b| b.as_rules()),
+            ) {
+                (Some(new), Some(old)) => report.to_html_with_base(repo, new, old),
+                _ => report.to_html(repo, current),
+            };
             write_output(path, &html)?;
             inputs
                 .subjects

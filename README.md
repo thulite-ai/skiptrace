@@ -155,6 +155,12 @@ skiptrace audit --repo . --observations runs.jsonl \
   --explain --suggest
 ```
 
+## Preview a proposed filter offline
+
+In a development checkout, run the **First run** example above and open `quick-audit.html`. Choose **Add reads**, **Add probes** or **Both additions** when the corresponding suggestions are available. To compare your own proposed filter, pass `--base-rules current.yml --rules proposal.yml` on the same saved observations.
+
+The script-free report counts distinct job/path pairs and replays the built-in matcher. Repeated observations can make the original totals larger. Missing-file probes affect the projection only under `--fail-on-ghosts`. Incomplete observations and policy gaps suppress the preview. No rule file changes. The command exits with the actual audit result.
+
 ## Selectors and glob dialects
 
 ### Rules file (`--rules`) and `--glob-dialect <default|github>`

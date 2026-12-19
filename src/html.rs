@@ -535,6 +535,7 @@ footer p{
 fn page_start(title: &str, eyebrow: &str, heading: &str, lead: &str) -> String {
     let version = env!("CARGO_PKG_VERSION");
     let fonts = font_face_css();
+    let preview = crate::preview::CSS;
     format!(
         "<!doctype html>\n\
 <html lang=\"en\">\n\
@@ -545,7 +546,7 @@ fn page_start(title: &str, eyebrow: &str, heading: &str, lead: &str) -> String {
 <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'\">\n\
 <title>{title_esc} · skiptrace</title>\n\
 <style>\n\
-{fonts}{STYLE}</style>\n\
+{fonts}{STYLE}{preview}</style>\n\
 </head>\n\
 <body>\n\
 {SKY_SVG}\n\
@@ -783,7 +784,12 @@ pub(crate) fn render_blind_spots(matrix: &BlindSpots) -> String {
 /// and `skiptrace run --html`, with a compact `scopedrift`-style verdict bar,
 /// single-row scannable findings ledger, crisp multiline YAML suggestions, and
 /// a flat obsidian tracked-file × job matrix.
-pub(crate) fn render_audit(report: &Report, repo: &Repository, rules: Option<&Rules>) -> String {
+pub(crate) fn render_audit(
+    report: &Report,
+    repo: &Repository,
+    rules: Option<&Rules>,
+    base: Option<&Rules>,
+) -> String {
     let mut out = page_start(
         "Path filter audit",
         "// strace-observed inputs · deterministic CI path-filter audit",
@@ -824,6 +830,11 @@ pub(crate) fn render_audit(report: &Report, repo: &Repository, rules: Option<&Ru
     )
     .unwrap();
 
+    if let Some(rules) = rules
+        && (base.is_some() || report.suggestion.is_some())
+    {
+        crate::preview::render(&mut out, report, rules, base);
+    }
     // Trace / policy diagnostics (exit 2).
     if !report.errors.is_empty()
         || !report.evidence_gaps.is_empty()

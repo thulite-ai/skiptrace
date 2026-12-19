@@ -2318,3 +2318,64 @@ fn live_skiptrace_run_real_cargo_check_on_rust_paths_example() {
     assert!(html.contains("<pre>check:\n  - &#39;Cargo.lock&#39;\n  - &#39;Cargo.toml&#39;"));
     assert!(!html.contains("<script") && !html.contains("://") && !html.contains("\\u000a"));
 }
+
+#[test]
+fn preview_replays_rule_tiers_and_base_without_writing_the_filters() {
+    let f = Fixture::new();
+    let paths = r#"{"revision":"v1","job_id":"package","feature_set":[],"observed_paths":["assets/index","assets/type/menu.font"],"ghost_paths":[".cargo/config.toml","build.rs"],"trace_complete":true}"#;
+    f.write("runs", &format!("{paths}\n{paths}\n"));
+    f.rules("assets/index");
+    f.write("prior", "package:\n  - 'assets/**'\n  - 'build.rs'\n");
+    let preview = |strict: bool| {
+        let mut cmd = f.cmd("audit");
+        cmd.args([
+            "--observations",
+            "runs",
+            "--rules",
+            "rules",
+            "--base-rules",
+            "prior",
+            "--suggest",
+            "--ghosts",
+            "--html",
+            "audit.html",
+        ]);
+        if strict {
+            cmd.arg("--fail-on-ghosts");
+        }
+        let out = cmd.output().unwrap();
+        (
+            out.status.code(),
+            fs::read_to_string(f.0.join("audit.html")).unwrap(),
+        )
+    };
+    for strict in [false, true] {
+        let (status, html) = preview(strict);
+        assert_eq!(status, Some(1));
+        for expected in [
+            "Proposed · projected exit 1</small><strong>Missed reads 1 · Uncovered probes 2",
+            "Both additions · projected exit 0</small><strong>Missed reads 0 · Uncovered probes 0",
+            "Now missed · Probe · package / build.rs",
+            "Add probes · projected exit 1</small><strong>Missed reads 1 · Uncovered probes 0",
+            &format!(
+                "Add reads · projected exit {}</small><strong>Missed reads 0 · Uncovered probes 2",
+                u8::from(strict)
+            ),
+            &format!(
+                "Previous · projected exit {}</small><strong>Missed reads 0 · Uncovered probes 1",
+                u8::from(strict)
+            ),
+        ] {
+            assert!(html.contains(expected), "{expected}");
+        }
+        assert!(!html.contains("<script"));
+    }
+    f.write("runs", &paths.replace("true", "false"));
+    let (status, html) = preview(false);
+    assert_eq!(status, Some(2));
+    assert!(!html.contains("projected exit"));
+    assert_eq!(
+        fs::read_to_string(f.0.join("rules")).unwrap(),
+        "package:\n  - 'assets/index'\n"
+    );
+}

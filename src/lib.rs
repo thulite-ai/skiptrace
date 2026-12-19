@@ -7,6 +7,7 @@ pub mod evidence;
 mod html;
 mod json;
 mod paths;
+mod preview;
 mod selector;
 mod sha256;
 mod suggest;
@@ -772,7 +773,12 @@ impl Report {
     /// Render a self-contained, script-free HTML audit report with a tracked-file × job
     /// matrix styled in the Thulite Vein aesthetic.
     pub fn to_html(&self, repo: &Repository, rules: Option<&Rules>) -> String {
-        html::render_audit(self, repo, rules)
+        html::render_audit(self, repo, rules, None)
+    }
+
+    /// Compare saved observations under the base and proposed built-in rules.
+    pub fn to_html_with_base(&self, repo: &Repository, rules: &Rules, base: &Rules) -> String {
+        html::render_audit(self, repo, Some(rules), Some(base))
     }
 
     /// Notes jobs the policy asked for and did not see. In the strict profile,
