@@ -1,4 +1,4 @@
-<h1 align="center"><img src="docs/assets/readme-hero-skiptrace-1600x500.png" alt="skiptrace: trace what builds actually read" width="800"></h1>
+<h1 align="center"><img src="docs/assets/first-run.svg" alt="skiptrace · Would this change run CI? The package filter misses the font read and two probes for missing files." width="900"></h1>
 
 The package job reads `assets/menu.font`, but its CI filter watches only `src/**`. Skiptrace compares files a job actually opened with the changes that would trigger it.
 
