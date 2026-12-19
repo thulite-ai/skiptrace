@@ -2,13 +2,13 @@
 
 The package job reads `assets/menu.font`, but its CI filter watches only `src/**`. Skiptrace compares files a job actually opened with the changes that would trigger it.
 
-[Download v0.2.0](https://github.com/thulite-ai/skiptrace/releases/tag/v0.2.0) · [crates.io](https://crates.io/crates/skiptrace) · Linux x86-64 and arm64
+[Download v0.2.1](https://github.com/thulite-ai/skiptrace/releases/tag/v0.2.1) · [crates.io](https://crates.io/crates/skiptrace) · Linux x86-64 and arm64
 
-**In this checkout · 0.2.1 candidate** · [Preview a proposed filter offline](#preview-a-proposed-filter-offline). The download above is the last published version.
+**New in 0.2.1** · [Preview a proposed filter offline](#preview-a-proposed-filter-offline)
 
 ## First run
 
-Run this in the [v0.2.0 source tree](https://github.com/thulite-ai/skiptrace/tree/v0.2.0) with Rust installed.
+Run this in the [v0.2.1 source tree](https://github.com/thulite-ai/skiptrace/tree/v0.2.1) with Rust installed.
 
 ```sh
 cargo run --release --locked --offline -- audit \
@@ -282,7 +282,7 @@ Use the repository's composite action to run `skiptrace` in CI. It automatically
 
 ```yaml
 - name: Audit CI path filters
-  uses: thulite-ai/skiptrace@v0.2.0
+  uses: thulite-ai/skiptrace@v0.2.1
   with:
     repo: .
     job: check
