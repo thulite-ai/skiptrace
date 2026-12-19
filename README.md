@@ -4,6 +4,8 @@ The package job reads `assets/menu.font`, but its CI filter watches only `src/**
 
 [Download v0.2.0](https://github.com/thulite-ai/skiptrace/releases/tag/v0.2.0) · [crates.io](https://crates.io/crates/skiptrace) · Linux x86-64 and arm64
 
+**In this checkout · 0.2.1 candidate** · [Preview a proposed filter offline](#preview-a-proposed-filter-offline). The download above is the last published version.
+
 ## First run
 
 Run this in the [v0.2.0 source tree](https://github.com/thulite-ai/skiptrace/tree/v0.2.0) with Rust installed.
@@ -157,7 +159,7 @@ skiptrace audit --repo . --observations runs.jsonl \
 
 ## Preview a proposed filter offline
 
-In a development checkout, run the **First run** example above and open `quick-audit.html`. Choose **Add reads**, **Add probes** or **Both additions** when the corresponding suggestions are available. To compare your own proposed filter, pass `--base-rules current.yml --rules proposal.yml` on the same saved observations.
+In the 0.2.1 source tree, run the **First run** example above and open `quick-audit.html`. Choose **Add reads**, **Add probes** or **Both additions** when the corresponding suggestions are available. To compare your own proposed filter, pass `--base-rules current.yml --rules proposal.yml` on the same saved observations.
 
 The script-free report counts distinct job/path pairs and replays the built-in matcher. Repeated observations can make the original totals larger. Missing-file probes affect the projection only under `--fail-on-ghosts`. Incomplete observations and policy gaps suppress the preview. No rule file changes. The command exits with the actual audit result.
 
