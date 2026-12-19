@@ -1,12 +1,35 @@
 <h1 align="center"><img src="docs/assets/readme-hero-skiptrace-1600x500.png" alt="skiptrace: trace what builds actually read" width="800"></h1>
 
-Find CI path filters that miss files a job actually reads—and missing files (`ENOENT`) a job probes that a PR could create without triggering CI.
+The package job reads `assets/menu.font`, but its CI filter watches only `src/**`. Skiptrace compares files a job actually opened with the changes that would trigger it.
+
+[Download v0.2.0](https://github.com/thulite-ai/skiptrace/releases/tag/v0.2.0) · [crates.io](https://crates.io/crates/skiptrace) · Linux x86-64 and arm64
+
+## First run
+
+Run this in the [v0.2.0 source tree](https://github.com/thulite-ai/skiptrace/tree/v0.2.0) with Rust installed.
+
+```sh
+cargo run --release --locked --offline -- audit \
+  --repo examples/quick-demo --manifest examples/quick-demo/manifest.txt \
+  --observations examples/quick-demo/observations.jsonl \
+  --rules examples/quick-demo/filters.yml \
+  --explain --suggest --ghosts --html quick-audit.html
+```
+
+**Expected exit 1.** Open `quick-audit.html`. Adding the font covers the observed read. Two missing files remain uncovered if someone creates them later. This replay uses saved observations and needs no `strace`.
+
+A clean audit covers the observed inputs for one revision and feature set. **Observations never authorize skipping a job.**
+
+## Capture a Linux build
 
 ![skiptrace run catching missed Cargo.toml, Cargo.lock, and assets/banner.txt reads plus ENOENT ghost probes](docs/assets/terminal-skiptrace.png)
 
-Run a real build command once under `skiptrace run` with `--explain --suggest --ghosts --html`. On the checked-in `examples/rust-paths/` crate, the `check` job watches only `src/**`, so `cargo check` misses `Cargo.toml`, `Cargo.lock`, and `assets/banner.txt` (embedded via `include_str!`) and exposes uncovered `ENOENT` probes like `.cargo/config.toml` and `build.rs`:
+Run a real build command once under `skiptrace run` with `--explain --suggest --ghosts --html`. On the checked-in `examples/rust-paths/` crate, the `check` job watches only `src/**`, so the filter misses changes to `Cargo.toml`, `Cargo.lock`, and `assets/banner.txt` (embedded via `include_str!`) and exposes uncovered `ENOENT` probes like `.cargo/config.toml` and `build.rs`:
 
 ![skiptrace offline HTML path-filter audit report](docs/assets/skiptrace-audit.png)
+
+<details>
+<summary>Capture command and sample output</summary>
 
 ```console
 $ skiptrace run --repo examples/rust-paths \
@@ -48,7 +71,7 @@ $ echo $?
 1
 ```
 
-A counterexample identifies a filter to investigate. A clean audit only describes the inputs witnessed at that revision with that feature set. **Observations never authorize skipping a job.**
+</details>
 
 **Prebuilt binaries** for Linux (x86-64, arm64) ship with each tagged release.
 Run `cargo binstall skiptrace`, or download the archive and `SHA256SUMS` from the
@@ -56,7 +79,7 @@ release page and check it with `sha256sum -c SHA256SUMS --ignore-missing`.
 
 ## Portable quick demos (no `strace` required)
 
-Build with `cargo build --locked --offline` and audit the checked-in fixtures on any platform:
+Run these examples from the repository root with `skiptrace` on your PATH. The audit reads a saved trace.
 
 - **`examples/quick-demo/`** — minimal pre-captured JSONL observation audit:
 
