@@ -32,12 +32,63 @@ impl Fixture {
     fn rules(&self, p: &str) {
         self.write("rules", &format!("package:\n  - '{p}'\n"));
     }
+    // Cargo leaves the Git index, CI workflow and nested workspaces out of
+    // the archive. Recreate a small tracked Cargo consumer there so the
+    // same end-to-end assertions still exercise real file observations.
+    fn cargo_repo(&self, example: bool) -> PathBuf {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if !(root.join("Cargo.toml.orig").is_file() && root.join(".cargo_vcs_info.json").is_file())
+        {
+            return if example {
+                root.join("examples/rust-paths")
+            } else {
+                root
+            };
+        }
+        let project = self.0.join("consumer");
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::create_dir_all(project.join("assets")).unwrap();
+        fs::create_dir_all(project.join(".github/workflows")).unwrap();
+        for (file, body) in [
+            (
+                "Cargo.toml",
+                "[package]\nname='consumer'\nversion='0.1.0'\nedition='2024'\nreadme=false\n[workspace]\n",
+            ),
+            (
+                "Cargo.lock",
+                "version = 4\n[[package]]\nname = \"consumer\"\nversion = \"0.1.0\"\n",
+            ),
+            ("README.md", "Consumer\n"),
+            (
+                "src/lib.rs",
+                "pub mod util;\npub const TEXT: &str = include_str!(\"../assets/banner.txt\");\n",
+            ),
+            ("src/util.rs", ""),
+            ("assets/banner.txt", "Example\n"),
+            (
+                "manifest.txt",
+                "Cargo.toml\nCargo.lock\nREADME.md\nsrc/lib.rs\nsrc/util.rs\nassets/banner.txt\n",
+            ),
+            ("filters.yml", "check:\n  - 'src/**'\n"),
+            (
+                ".github/workflows/ci.yml",
+                "on:\n  push:\n    branches: [main]\n  pull_request:\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo check\n",
+            ),
+        ] {
+            fs::write(project.join(file), body).unwrap();
+        }
+        Self::track(&project, ".");
+        project
+    }
     #[cfg(target_os = "linux")]
     fn git_track(&self, path: &str) {
+        Self::track(&self.0, path);
+    }
+    fn track(root: &std::path::Path, path: &str) {
         for args in [&["init", "-q"][..], &["add", "--", path][..]] {
             assert!(
                 Command::new("git")
-                    .current_dir(&self.0)
+                    .current_dir(root)
                     .args(args)
                     .status()
                     .unwrap()
@@ -1309,7 +1360,7 @@ fn quick_demo_runs_without_strace() {
 #[test]
 fn live_skiptrace_run_cargo_metadata_and_json_outputs() {
     let f = Fixture::new();
-    let repo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_dir = f.cargo_repo(false);
     f.write("rules", "check:\n  - 'src/**'\n");
     let ev = f.0.join("ev.json");
     let sarif = f.0.join("out.sarif");
@@ -2208,7 +2259,8 @@ fn audit_html_renders_vein_matrix_escapes_paths_and_suppresses_incomplete_sugges
 
 #[test]
 fn unfiltered_workflow_reports_full_coverage_in_cli() {
-    let repo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let f = Fixture::new();
+    let repo_dir = f.cargo_repo(false);
     let ci_yml = repo_dir.join(".github/workflows/ci.yml");
     let out = check(
         Command::new(BIN)
@@ -2235,7 +2287,7 @@ fn unfiltered_workflow_reports_full_coverage_in_cli() {
 #[test]
 fn live_skiptrace_run_real_cargo_check_on_rust_paths_example() {
     let f = Fixture::new();
-    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/rust-paths");
+    let example = f.cargo_repo(true);
     let target_dir = f.0.join("cargo-target");
     let audit_html = f.0.join("audit.html");
     let blind_html = f.0.join("blind.html");
