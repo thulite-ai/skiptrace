@@ -47,7 +47,7 @@ struct Given {
 
 impl Names {
     /// The name the checkout has for what was called `name` at `line`.
-    fn kept<'a>(&self, name: &'a Path, line: usize) -> Cow<'a, Path> {
+    pub(crate) fn kept<'a>(&self, name: &'a Path, line: usize) -> Cow<'a, Path> {
         if self.moved.is_empty() {
             return Cow::Borrowed(name);
         }

@@ -1706,6 +1706,38 @@ fn live_hard_link_from_before_the_run_is_observed() {
     assert!(seen("cat links/a && echo new > n && mv n assets/index"));
 }
 
+/// The kernel opens the program that a `#!` line names. No call shows it.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_interpreter_of_a_script_is_observed() {
+    let f = Fixture::new();
+    // A program of its own: a script would be opened by its shell, which the trace shows.
+    let copy = Command::new("cp")
+        .args(["-L", "/bin/sh"])
+        .arg(f.0.join("assets/sh"))
+        .status();
+    assert!(copy.unwrap().success());
+    std::os::unix::fs::symlink("sh", f.0.join("assets/link")).unwrap();
+    f.git_track("assets");
+    f.script("relative", "#!./assets/link\nexit 0\n");
+    f.script(
+        "absolute",
+        &format!("#!{}\n", f.0.join("assets/sh").display()),
+    );
+    f.script("chain", "#! \t./relative x\nexit 0\n");
+    for (command, seen) in [
+        ("./relative", r#"["assets/link","assets/sh"]"#),
+        ("./absolute", r#"["assets/sh"]"#),
+        ("./chain", r#"["assets/link","assets/sh"]"#),
+    ] {
+        let out = check(live_run(&f, &[], &[command]).output().unwrap(), 0);
+        assert!(
+            out.contains(&format!(r#""observed_paths":{seen},"trace_complete":true"#)),
+            "{command}: {out}"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn live_command_output_is_visible_and_kept_off_reports() {

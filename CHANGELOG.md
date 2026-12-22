@@ -18,6 +18,8 @@ A path such as `##[add-mask]a` or `::error::b` is printed with an escape, so tha
 
 A tracked file now counts as read when the command reads it under another name: after a rename of the file or of a directory above it, through a hard link, or through a symlink that is gone again, also when its name went to another file. These runs used to report a complete trace without the file. The strace filter gains `rename`, `renameat`, `renameat2`, `link`, `linkat`, `symlink`, `symlinkat`, `unlink` and `unlinkat`. A hard link that was there before the run counts too, as long as it is still there afterwards.
 
+A tracked program that a `#!` line names counts as read when the script runs. Linux opens it without a call that the trace shows.
+
 Filters of `dorny/paths-filter` agree with the action in more cases. `*.*` and `{a.*,b}` do not select a file whose name ends with a period. `{+a,b}`, which the action never matches, is refused, and so is a doubled `+`, `$` or `^` in a pattern without a slash, such as `lib*.c++`, which the action reads as a regular expression.
 
 SARIF names a file as a URI. A space, `#` or `%` in a path used to be written as it was, so a code scanning page could not find the file.

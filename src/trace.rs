@@ -6,6 +6,8 @@ use crate::{
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Read,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -771,10 +773,53 @@ fn named_path(
     Ok(base.join(name))
 }
 
+/// The program that the `#!` line of a script names, as Linux reads it.
+fn interpreter(script: &Path) -> Option<Vec<u8>> {
+    if !fs::metadata(script).ok()?.is_file() {
+        return None;
+    }
+    let mut head = Vec::new();
+    let file = fs::File::open(script).ok()?;
+    file.take(256).read_to_end(&mut head).ok()?;
+    let line = head.strip_prefix(b"#!")?.split(|b| *b == b'\n').next()?;
+    let mut words = line.split(|b| matches!(b, b' ' | b'\t' | 0));
+    Some(words.find(|word| !word.is_empty())?.to_vec())
+}
+
 impl Import<'_> {
+    /// Follow the `#!` line of a program that was started, if it is a script. The
+    /// kernel opens the interpreter itself, so no call in the trace names it.
+    fn interpreters(
+        &mut self,
+        pid: u32,
+        (begin, end): (usize, usize),
+        mut program: PathBuf,
+    ) -> Result<()> {
+        // An interpreter can be a script too. Linux follows five.
+        for _ in 0..5 {
+            let Some(name) = interpreter(&self.names.kept(&program, begin)) else {
+                break;
+            };
+            let name = String::from_utf8(name).map_err(|_| "non-UTF-8 interpreter path")?;
+            let mut path = PathBuf::from(name);
+            if path.is_relative() {
+                let proc = self
+                    .processes
+                    .get(&pid)
+                    .ok_or("PID has no matching spawn")?;
+                path = proc.base("AT_FDCWD", begin, end)?.join(path);
+            }
+            program = self
+                .repo
+                .resolve_during(&path, true, self.seen, &self.names, begin)
+                .map_err(|e| format_resolve_error(&e, &path, None))?;
+        }
+        Ok(())
+    }
+
     /// Follow one rename, link or removal. `returned` is false when the process died in
     /// the call: the kernel may have finished it, so both names stay in use.
-    fn give_name(
+    fn change_names(
         &mut self,
         pid: u32,
         (begin, end): (usize, usize),
@@ -1263,6 +1308,7 @@ impl Import<'_> {
                     .map_err(|e| format_resolve_error(&e, &path, None));
                 if name == "execve" {
                     proc.exec();
+                    return self.interpreters(pid, (begin, end), res?);
                 }
                 res?;
             }
@@ -1305,6 +1351,7 @@ impl Import<'_> {
                     .map_err(|e| format_resolve_error(&e, &path, fd_annotation(fd)));
                 if name == "execveat" {
                     proc.exec();
+                    return self.interpreters(pid, (begin, end), res?);
                 }
                 res?;
             }
