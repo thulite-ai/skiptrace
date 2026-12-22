@@ -312,7 +312,7 @@ pub(crate) fn format_path_display(path: &str) -> String {
 /// from directory/extensionless probes (such as `benches`, `src/bin`, `.cargo`).
 pub(crate) fn ghost_subject_kind(path: &str) -> &'static str {
     let base = path.rsplit('/').next().unwrap_or(path);
-    if base.len() > 1 && base[1..].contains('.') {
+    if base.chars().skip(1).any(|c| c == '.') {
         "file"
     } else {
         "directory/path"

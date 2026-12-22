@@ -14,6 +14,8 @@ Errors print the names in them with escapes for control characters, line breaks 
 
 A tracked file now counts as read when the command reads it under another name: after a rename of the file or of a directory above it, through a hard link, or through a symlink that is gone again. These runs used to report a complete trace without the file. The strace filter gains `rename`, `renameat`, `renameat2`, `link`, `linkat`, `symlink` and `symlinkat`.
 
+`--ghosts` no longer stops with a panic message when the command looked for a file whose name starts with a letter such as `é`. An optional rule for a directory such as `!a` used to read `'!a/**'`, which leaves the directory out, and is now escaped or refused. A suggestion for a path with invisible characters is refused.
+
 `skiptrace run` works with Node.js and CMake on current kernels. Their event loop opens an io_uring, which made every such trace incomplete. The command now gets `ENOSYS` for `io_uring_setup` and falls back to calls the trace shows.
 
 A tracked file that the command inherits as standard input, as in `skiptrace run ... -- wc -l < data.csv`, counts as read.

@@ -2821,6 +2821,46 @@ fn preview_replays_rule_tiers_and_base_without_writing_the_filters() {
 }
 
 #[test]
+fn an_optional_rule_names_a_directory_literally() {
+    let f = Fixture::new();
+    f.write("tracked", "x\n");
+    f.write("rules", "job:\n  - 'x'\n");
+    let suggested = |top: &str, dialect: &str| {
+        f.write(
+            "runs",
+            &format!(
+                "{{\"revision\":\"r\",\"job_id\":\"job\",\"feature_set\":[],\"observed_paths\":[\"x\"],\"ghost_paths\":[\"{top}/a\",\"{top}/{top}.b\"],\"trace_complete\":true}}"
+            ),
+        );
+        let args = ["--rules", "rules", "--observations", "runs", "--ghosts"];
+        let audit = f
+            .cmd("audit")
+            .args(args)
+            .args(["--suggest", "--glob-dialect", dialect])
+            .output();
+        check(audit.unwrap(), 0)
+    };
+    for dialect in ["default", "github"] {
+        // A name may start with a letter of more than one byte.
+        let text = suggested("é", dialect);
+        assert!(text.contains("    - 'é/**'\n"), "{text}");
+        assert!(
+            text.contains("probed é/é.b (ENOENT); creating this file"),
+            "{text}"
+        );
+    }
+    // The rules would read `!q/**` as a pattern that leaves `q` out.
+    let text = suggested("!q", "default");
+    assert!(!text.contains("/**'"), "{text}");
+    assert!(
+        text.contains("job job path !q/a: leading '!' cannot be escaped"),
+        "{text}"
+    );
+    let text = suggested("!q", "github");
+    assert!(text.contains(r"    - '\!q/**'"), "{text}");
+}
+
+#[test]
 fn a_hostile_name_does_not_reach_the_terminal() {
     let f = Fixture::new();
     f.rules("assets/**");

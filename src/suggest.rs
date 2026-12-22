@@ -274,13 +274,16 @@ fn compute_ghost_tier(
             }
         }
 
-        let mut dir_globs: BTreeSet<String> = BTreeSet::new();
+        let mut dir_globs: BTreeMap<&str, String> = BTreeMap::new();
         for (top, members) in &by_top_dir {
             // Collapse to `<dir>/**` when multiple ghosts share the directory or it is a
             // hidden config directory (like `.cargo`), ONLY if `<dir>/**` selects zero
             // collateral tracked paths that aren't already selected by `job`.
-            if members.len() >= 2 || top.starts_with('.') {
-                let candidate = format!("{top}/**");
+            // The name of the directory has to be literal too: `!a/**` leaves `a` out.
+            if (members.len() >= 2 || top.starts_with('.'))
+                && let Ok(literal) = base_rules.literal_pattern(top)
+            {
+                let candidate = format!("{literal}/**");
                 let candidate_map = BTreeMap::from([(job.clone(), vec![candidate.clone()])]);
                 if let Ok(test_rules) = base_rules.with_appended_rules(&candidate_map) {
                     let has_collateral = repo.tracked_paths().iter().any(|tracked| {
@@ -291,19 +294,16 @@ fn compute_ghost_tier(
                         .iter()
                         .all(|member| test_rules.explain_job(job, member).0);
                     if !has_collateral && covers_all {
-                        dir_globs.insert((*top).to_owned());
+                        dir_globs.insert(top, candidate);
                     }
                 }
             }
         }
 
-        let mut patterns: BTreeSet<String> = BTreeSet::new();
-        for top in &dir_globs {
-            patterns.insert(format!("{top}/**"));
-        }
+        let mut patterns: BTreeSet<String> = dir_globs.values().cloned().collect();
         for path in paths {
             if let Some((top, _)) = path.split_once('/')
-                && dir_globs.contains(top)
+                && dir_globs.contains_key(top)
             {
                 continue;
             }

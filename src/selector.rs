@@ -318,10 +318,12 @@ impl Rules {
     /// rules dialect, or fail closed if `path` cannot be represented faithfully.
     pub fn literal_pattern(&self, path: &str) -> Result<String> {
         if path.is_empty()
-            || path.chars().any(char::is_control)
+            || path.chars().any(crate::json::is_unsafe_display)
             || path.split('/').any(|s| matches!(s, "" | "." | ".."))
         {
-            return Err("path contains control characters or invalid segments".into());
+            return Err(
+                "path contains control or invisible characters, or invalid segments".into(),
+            );
         }
         match self.dialect {
             GlobDialect::Default => {
@@ -818,6 +820,7 @@ mod tests {
         assert!(default_rules.literal_pattern("assets/menu?.font").is_err());
         assert!(default_rules.literal_pattern("assets/[ab].font").is_err());
         assert!(default_rules.literal_pattern("!lead.txt").is_err());
+        assert!(default_rules.literal_pattern("a\u{200b}b.txt").is_err());
 
         let gh_rules =
             Rules::parse_with_dialect("pkg:\n  - 'src/**'\n", GlobDialect::Github).unwrap();
