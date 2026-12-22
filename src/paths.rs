@@ -59,22 +59,17 @@ impl Names {
             .map_or(Cow::Borrowed(name), Cow::Owned)
     }
 
-    /// The symlink target `name` had at `line`: what the run wrote there, unless
-    /// the checkout now has something other than a symlink under that name.
+    /// The symlink target `name` had at `line`: what the run wrote there, or else
+    /// what the checkout has now.
     fn target(&self, name: &Path, line: usize) -> std::io::Result<Option<PathBuf>> {
+        if let Some(given) = self.links.get(name).filter(|given| line <= given.until) {
+            return Ok(Some(given.is.clone()));
+        }
         let kept = self.kept(name, line);
-        let written = || {
-            let given = self.links.get(name).filter(|given| line <= given.until)?;
-            Some(given.is.clone())
-        };
-        match fs::symlink_metadata(&kept) {
-            Ok(m) if m.is_symlink() => match written() {
-                Some(target) => Ok(Some(target)),
-                None => fs::read_link(&kept).map(Some),
-            },
-            Ok(_) => Ok(None),
-            Err(e) if e.kind() == ErrorKind::NotFound => written().map(Some).ok_or(e),
-            Err(e) => Err(e),
+        if fs::symlink_metadata(&kept)?.is_symlink() {
+            fs::read_link(&kept).map(Some)
+        } else {
+            Ok(None)
         }
     }
 
@@ -83,6 +78,16 @@ impl Names {
         retire(&mut self.moved, &name, line);
         let until = usize::MAX;
         self.links.insert(name, Given { is: target, until });
+    }
+
+    /// Whether the run made a symlink.
+    pub(crate) fn has_links(&self) -> bool {
+        !self.links.is_empty()
+    }
+
+    /// Record that the run removed `name`. `line` is where the name ended.
+    pub(crate) fn unlink(&mut self, name: &Path, line: usize) {
+        retire(&mut self.links, name, line);
     }
 
     /// Record renames that took effect together: one, or the two halves of an

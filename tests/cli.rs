@@ -1626,6 +1626,11 @@ fn live_renamed_and_linked_inputs_are_observed() {
             "mkdir s && cd s && test -r ../assets/index && cd .. && rmdir s",
             r#"["assets/index"]"#,
         ),
+        // The name of a removed symlink can go to a file.
+        (
+            "ln -s assets/index u && test -e u && rm u && : >u",
+            r#"["assets/index"]"#,
+        ),
     ] {
         let out = live_run(&f, &[], &["sh", "-ec", script]).output().unwrap();
         let out = check(out, 0);

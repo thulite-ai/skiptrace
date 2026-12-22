@@ -242,11 +242,19 @@ fn event_pid(line: &str) -> Result<(u32, &str)> {
     Ok((pid, body.trim_start()))
 }
 
-/// Calls that give a file another name.
-fn gives_name(call: &str) -> bool {
+/// Calls that give a file another name or take one away.
+fn changes_names(call: &str) -> bool {
     matches!(
         call,
-        "rename" | "renameat" | "renameat2" | "link" | "linkat" | "symlink" | "symlinkat"
+        "rename"
+            | "renameat"
+            | "renameat2"
+            | "link"
+            | "linkat"
+            | "symlink"
+            | "symlinkat"
+            | "unlink"
+            | "unlinkat"
     )
 }
 
@@ -282,12 +290,12 @@ fn events(input: &str) -> Result<(Vec<Event>, Option<String>)> {
                 return Err("resumed syscall name mismatch".into());
             }
             let joined = format!("{start}{tail}");
-            let order = if matches!(name, "clone" | "clone3" | "fork" | "vfork") || gives_name(name)
-            {
-                begin
-            } else {
-                n
-            };
+            let order =
+                if matches!(name, "clone" | "clone3" | "fork" | "vfork") || changes_names(name) {
+                    begin
+                } else {
+                    n
+                };
             out.push(Event {
                 order,
                 begin,
@@ -303,7 +311,7 @@ fn events(input: &str) -> Result<(Vec<Event>, Option<String>)> {
                 } else if body.starts_with("+++ killed by ") && body.ends_with(" +++") {
                     // A process killed by a fatal signal never prints `<... resumed>`.
                     pending.remove(&pid);
-                    if gives_name(pending_name) {
+                    if changes_names(pending_name) {
                         // The name outlives the process that gave it.
                         out.push(Event {
                             order: begin,
@@ -764,7 +772,7 @@ fn named_path(
 }
 
 impl Import<'_> {
-    /// Follow one rename or link. `returned` is false when the process died in
+    /// Follow one rename, link or removal. `returned` is false when the process died in
     /// the call: the kernel may have finished it, so both names stay in use.
     fn give_name(
         &mut self,
@@ -800,6 +808,22 @@ impl Import<'_> {
                 .repo
                 .resolve_during(&name, false, &mut unread, &self.names, begin)?;
             self.names.link(name, target, end);
+            return Ok(());
+        }
+        if call.starts_with("unlink") {
+            // Only the end of a symlink that the run made changes a lookup.
+            let directory = args.get(2).is_some_and(|flags| *flags != "0");
+            if returned && self.names.has_links() && !directory {
+                let name = if call == "unlink" {
+                    path(at, arg(0)?)?
+                } else {
+                    path(arg(0)?, arg(1)?)?
+                };
+                let name =
+                    self.repo
+                        .resolve_during(&name, false, &mut unread, &self.names, begin)?;
+                self.names.unlink(&name, end);
+            }
             return Ok(());
         }
         let (old, new, flags) = if matches!(call, "rename" | "link") {
@@ -1000,11 +1024,11 @@ impl Import<'_> {
                 return Err(format!("interrupted syscall {name} without return value"));
             }
             proc.dying = true;
-            if !gives_name(name) {
+            if !changes_names(name) {
                 return Ok(());
             }
             // The kernel may have given the new name before the process died.
-            return self.give_name(pid, (begin, end), false, name, &args);
+            return self.change_names(pid, (begin, end), false, name, &args);
         }
         // A returned descriptor can carry a -y path, or fcntl can print
         // decoded flags in parentheses after the numeric result.
@@ -1368,8 +1392,8 @@ impl Import<'_> {
                 self.saw_checkout |= observed.starts_with(self.repo.root());
             }
             "wait4" | "waitid" => (),
-            _ if gives_name(name) => {
-                return self.give_name(pid, (begin, end), true, name, &args);
+            _ if changes_names(name) => {
+                return self.change_names(pid, (begin, end), true, name, &args);
             }
             "io_uring_setup" | "io_uring_enter" | "io_uring_register" => {
                 return Err(format!(
@@ -1910,6 +1934,16 @@ mod tests {
                  7 rename(\"cur.new\", \"cur\") = 0
                  7 newfstatat(HERE, \"cur/f\", STAT, 0) = 0",
                 "assets/g other/f",
+            ),
+            (
+                "a symlink whose name went to a file",
+                "7 symlink(\"../assets/f\", \"other/f\") = 0
+                 7 newfstatat(HERE, \"other/f\", STAT, 0) = 0
+                 7 unlinkat(HERE, \"other/f\", 0) = 0
+                 7 symlink(\"../assets/g\", \"other/f\") = 0
+                 7 unlink(\"other/f\") = 0
+                 7 newfstatat(HERE, \"other/f\", STAT, 0) = 0",
+                "assets/f other/f",
             ),
             (
                 "another process, inside the moved directory",
