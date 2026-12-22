@@ -20,6 +20,24 @@ use std::{
 
 const STRACE_FILTER: &str = "trace=?open,openat,?openat2,?stat,?stat64,?lstat,?lstat64,newfstatat,?fstatat64,?statx,?access,faccessat,?faccessat2,?readlink,readlinkat,statfs,execve,?execveat,clone,?clone3,?fork,?vfork,chdir,fchdir,close,?close_range,dup,?dup2,dup3,fcntl,?fcntl64,getcwd,wait4,waitid,exit,exit_group,chroot,pivot_root,setns,unshare,mount,?move_mount,umount2,?rename,?renameat,?renameat2,?link,linkat,?symlink,symlinkat,?io_uring_setup,?io_uring_enter,?io_uring_register,?open_by_handle_at,?pidfd_getfd,recvmsg,?recvmmsg,?recvmmsg_time64";
 
+/// Node.js, CMake and other libuv programs open an io_uring for their event loop,
+/// and file access through one is invisible here. The command gets the answer of
+/// a kernel without io_uring, and falls back to calls that the trace shows.
+const STRACE_INJECT: &str = "inject=?io_uring_setup:error=ENOSYS";
+
+/// Everything before the path that `-o` writes to.
+const STRACE_ARGS: [&str; 9] = [
+    "-f",
+    "-y",
+    "-s",
+    "4096",
+    "-e",
+    STRACE_FILTER,
+    "-e",
+    STRACE_INJECT,
+    "-o",
+];
+
 const HELP: &str = "skiptrace — Find CI path filters that miss files a job actually reads.
 Traces real commands under Linux strace (or audits saved JSONL observations)
 and reports uncovered reads, ENOENT ghost probes, and repo-wide blind spots.
@@ -764,7 +782,7 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
         };
         let status = Command::new("strace")
             .current_dir(&workdir)
-            .args(["-f", "-y", "-s", "4096", "-e", STRACE_FILTER, "-o"])
+            .args(STRACE_ARGS)
             .arg(&trace_pipe.target)
             .arg("--")
             .args(cmd_args)
@@ -775,7 +793,7 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
     } else {
         let mut child = Command::new("strace")
             .current_dir(&workdir)
-            .args(["-f", "-y", "-s", "4096", "-e", STRACE_FILTER, "-o"])
+            .args(STRACE_ARGS)
             .arg(&trace_pipe.target)
             .arg("--")
             .args(cmd_args)
@@ -1099,6 +1117,7 @@ mod tests {
 
     #[test]
     fn manual_capture_docs_carry_the_whole_filter() {
-        assert!(include_str!("../README.md").contains(STRACE_FILTER));
+        let readme = include_str!("../README.md");
+        assert!(readme.contains(STRACE_FILTER) && readme.contains(STRACE_INJECT));
     }
 }

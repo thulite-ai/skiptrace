@@ -1497,37 +1497,40 @@ if PASS:
 
 #[cfg(target_os = "linux")]
 #[test]
-fn live_io_uring_and_pidfd_getfd_fail_closed_when_the_kernel_allows_them() {
+fn live_io_uring_is_refused_and_pidfd_getfd_fails_closed() {
     let f = Fixture::new();
     f.git_track("assets");
-    for (name, call) in [
-        ("io_uring_setup", "libc.syscall(425, 4, params)"),
-        (
-            "pidfd_getfd",
-            "libc.syscall(438, os.pidfd_open(os.getpid()), fd, 0)",
-        ),
-    ] {
+    let run = |call: &str| {
         let program = format!(
             r#"import ctypes, os
 fd = os.open("assets/index", os.O_RDONLY)
 libc = ctypes.CDLL(None, use_errno=True)
 params = ctypes.create_string_buffer(120)
 got = {call}
-open("result", "w").write("allowed" if got >= 0 else "refused")
+open("result", "w").write("allowed" if got >= 0 else os.strerror(ctypes.get_errno()))
 "#
         );
         let out = live_run(&f, &[], &[&PYTHON[..], &[&program]].concat())
             .output()
             .unwrap();
-        // A sandbox may refuse the call. Then nothing was hidden.
-        if fs::read_to_string(f.0.join("result")).unwrap() == "refused" {
-            assert!(check(out, 0).contains(r#""trace_complete":true"#));
-            continue;
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(stderr.contains(&format!("{name} succeeded")), "{stderr}");
-        assert!(check(out, 2).contains(r#""trace_complete":false"#));
+        (out, fs::read_to_string(f.0.join("result")).unwrap())
+    };
+
+    // Node.js and CMake open an io_uring whenever they get one. Without it they
+    // use calls that the trace shows.
+    let (out, result) = run("libc.syscall(425, 4, params)");
+    assert_eq!(result, "Function not implemented");
+    assert!(check(out, 0).contains(r#""observed_paths":["assets/index"],"trace_complete":true"#));
+
+    let (out, result) = run("libc.syscall(438, os.pidfd_open(os.getpid()), fd, 0)");
+    // A sandbox may refuse the call. Then nothing was hidden.
+    if result != "allowed" {
+        assert!(check(out, 0).contains(r#""trace_complete":true"#));
+        return;
     }
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(stderr.contains("pidfd_getfd succeeded"), "{stderr}");
+    assert!(check(out, 2).contains(r#""trace_complete":false"#));
 }
 
 /// Files read under a name that the command gave them and took away again.
