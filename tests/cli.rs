@@ -2176,6 +2176,31 @@ fn an_output_never_replaces_an_input_or_another_output() {
     );
 }
 
+/// The command reads its standard input. A report there would destroy it.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_output_never_replaces_a_file_the_command_gets_open() {
+    let f = Fixture::new();
+    f.git_track("assets");
+    fs::hard_link(f.0.join("assets/index"), f.0.join("other")).unwrap();
+    for (option, path) in [("--out", "assets/index"), ("--keep-trace", "other")] {
+        let input = fs::File::open(f.0.join("assets/index")).unwrap();
+        let out = live_run(&f, &[option, path], &["cat"])
+            .stdin(input)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("is a file the command gets open"),
+            "{out:?}"
+        );
+        check(out, 2);
+        assert_eq!(
+            fs::read_to_string(f.0.join("assets/index")).unwrap(),
+            "index"
+        );
+    }
+}
+
 #[test]
 fn evidence_envelope_is_canonical_bound_and_deterministic() {
     let f = Fixture::new();

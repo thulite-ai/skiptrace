@@ -186,6 +186,29 @@ struct Args {
     fail_on_blind_spots: bool,
 }
 
+/// The files that this process was started with, open for reading, as descriptor and path.
+/// The command inherits them, so no call in its trace names them.
+#[cfg(unix)]
+fn open_inputs() -> Vec<(String, PathBuf)> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::read_dir("/proc/self/fd")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            // The link's own mode says how the descriptor was opened.
+            let mode = entry.metadata().ok()?.permissions().mode();
+            let path = fs::read_link(entry.path()).ok()?;
+            (mode & 0o400 != 0).then(|| Some((entry.file_name().into_string().ok()?, path)))?
+        })
+        .collect()
+}
+
+#[cfg(not(unix))]
+fn open_inputs() -> Vec<(String, PathBuf)> {
+    Vec::new()
+}
+
 /// What tells one file from another: every path to a regular file gives the same answer,
 /// and so does every path to a place where there is no file yet. Devices and pipes have none.
 fn file_id(path: &Path) -> Option<PathBuf> {
@@ -260,7 +283,7 @@ impl Args {
     }
 
     /// Refuses an output that would destroy an input, a file that the traced command
-    /// names, or another output.
+    /// names or gets open, or another output.
     fn check_outputs(&self, command: &[String]) -> Result<()> {
         let value = |flag: &str| self.values.get(flag).map(String::as_str);
         let repo = Path::new(value("--repo").unwrap_or("."));
@@ -275,6 +298,9 @@ impl Args {
                     file_id(&workdir.join(word))?,
                     "is a file the command names".into(),
                 ))
+            }))
+            .chain(open_inputs().iter().filter_map(|(_, path)| {
+                Some((file_id(path)?, "is a file the command gets open".into()))
             }))
             .collect();
         for flag in OUTPUTS {

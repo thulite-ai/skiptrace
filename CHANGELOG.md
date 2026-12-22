@@ -2,6 +2,8 @@
 
 ## 0.3.0 · 2026-12-22
 
+An output never replaces a file that the traced command gets open. `skiptrace run ... --out data.csv -- wc -l < data.csv` used to write its row over the input. It is refused with exit code 2.
+
 `skiptrace run` reads strace's output through a pipe. With a temporary file, a full disk dropped whole trace lines while strace carried on, and a run could report a complete trace that left reads out.
 
 A report that cannot be written to standard output is an error with exit code 2, and requested receipts say `unknown`. On a full disk the command used to stop with a panic message. A reader that leaves early, such as `head`, does not change the exit code.
