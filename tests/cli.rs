@@ -2035,6 +2035,135 @@ fn a_refused_command_line_retires_older_reports_and_nothing_else() {
     }
 }
 
+/// Writing an output must not cost the user a file that was read, or another output.
+#[test]
+fn an_output_never_replaces_an_input_or_another_output() {
+    let f = Fixture::new();
+    f.write("runs", &row("package", r#""assets/index""#, "true"));
+    f.write("base", "package:\n  - 'assets/index'\n");
+    f.write("job.sh", "echo ran > ran\n");
+    f.write("select", "#!/bin/sh\n");
+    // A second name of the same file.
+    fs::hard_link(f.0.join("rules"), f.0.join("other")).unwrap();
+    let files = || {
+        let mut all: Vec<_> = fs::read_dir(&f.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| (fs::read_to_string(&path).unwrap(), path))
+            .collect();
+        all.sort();
+        all
+    };
+    let before = files();
+    let run = |line: &str| {
+        let mut words = line.split(' ');
+        let mode = words.next().unwrap();
+        // `extract-rules` takes no repository.
+        let mut cmd = if mode == "extract-rules" {
+            let mut cmd = Command::new(BIN);
+            cmd.current_dir(&f.0).arg(mode);
+            cmd
+        } else {
+            f.cmd(mode)
+        };
+        cmd.args(words).output().unwrap()
+    };
+    let refused = |line: &str, why: &str| {
+        let out = run(line);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(why),
+            "{line}: {out:?}"
+        );
+        check(out, 2);
+    };
+    let audit = "audit --observations runs --rules rules";
+    for (line, why) in [
+        (format!("{audit} --html rules"), "is an input file"),
+        (format!("{audit} --html other"), "is an input file"),
+        (
+            format!("{audit} --sarif assets/../runs"),
+            "is an input file",
+        ),
+        (format!("{audit} --evidence tracked"), "is an input file"),
+        (
+            format!("{audit} --base-rules base --evidence base"),
+            "is an input file",
+        ),
+        (
+            "audit --observations runs --selector-cmd ./select --html select".into(),
+            "is an input file",
+        ),
+        (
+            "blind-spots --rules rules --html rules".into(),
+            "is an input file",
+        ),
+        (
+            "blind-spots --dorny-filters rules --evidence rules".into(),
+            "is an input file",
+        ),
+        (
+            "extract-rules --dorny-filters rules --out rules".into(),
+            "is an input file",
+        ),
+        (
+            "extract-rules --github-workflow rules --out rules".into(),
+            "is an input file",
+        ),
+        (
+            "observe --trace runs --job a --revision b --out runs".into(),
+            "is an input file",
+        ),
+        (
+            "run --job a --keep-trace job.sh -- sh job.sh".into(),
+            "is a file the command names",
+        ),
+        (
+            "run --job a --cwd assets --out rules -- cat ../rules".into(),
+            "is a file the command names",
+        ),
+        // The path was left out.
+        (
+            format!("{audit} --html --evidence new"),
+            "missing value for --html",
+        ),
+        (
+            format!("{audit} --evidence -"),
+            "missing value for --evidence",
+        ),
+        (
+            "extract-rules --dorny-filters rules --out -".into(),
+            "missing value for --out",
+        ),
+    ] {
+        refused(&line, why);
+        // A receipt can still say that the run was refused.
+        let _ = fs::remove_file(f.0.join("new"));
+        assert_eq!(files(), before, "{line}");
+    }
+    for (line, flag) in [
+        (format!("{audit} --html new --evidence new"), "--html"),
+        (
+            format!("{audit} --evidence new --sarif assets/../new"),
+            "--evidence",
+        ),
+        (
+            "run --job a --out new --keep-trace new -- true".into(),
+            "--out",
+        ),
+    ] {
+        refused(&line, &format!("names the same file as {flag}"));
+        let _ = fs::remove_file(f.0.join("new"));
+        assert_eq!(files(), before, "{line}");
+    }
+    // A device is no file that could be lost.
+    #[cfg(unix)]
+    check(
+        run(&format!("{audit} --html /dev/null --evidence /dev/null")),
+        0,
+    );
+}
+
 #[test]
 fn evidence_envelope_is_canonical_bound_and_deterministic() {
     let f = Fixture::new();

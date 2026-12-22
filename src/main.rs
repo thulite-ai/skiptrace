@@ -141,6 +141,20 @@ const AUDIT_ONLY: &[&str] = &[
     "--html",
 ];
 
+/// Options that name a file to read.
+const INPUTS: &[&str] = &[
+    "--manifest",
+    "--trace",
+    "--observations",
+    "--rules",
+    "--github-workflow",
+    "--dorny-filters",
+    "--base-rules",
+];
+
+/// Options that name a file to write.
+const OUTPUTS: &[&str] = &["--out", "--keep-trace", "--html", "--evidence", "--sarif"];
+
 /// Options that only the `blind-spots` command takes.
 const MATRIX_ONLY: &[&str] = &["--format", "--fail-on-blind-spots"];
 
@@ -170,6 +184,26 @@ struct Args {
     suggest: bool,
     blind_spots: bool,
     fail_on_blind_spots: bool,
+}
+
+/// What tells one file from another: every path to a regular file gives the same answer,
+/// and so does every path to a place where there is no file yet. Devices and pipes have none.
+fn file_id(path: &Path) -> Option<PathBuf> {
+    match fs::metadata(path) {
+        #[cfg(unix)]
+        Ok(meta) if meta.is_file() => {
+            use std::os::unix::fs::MetadataExt as _;
+            Some(PathBuf::from(format!("{}:{}", meta.dev(), meta.ino())))
+        }
+        #[cfg(not(unix))]
+        Ok(meta) if meta.is_file() => fs::canonicalize(path).ok(),
+        Ok(_) => None,
+        Err(_) => {
+            let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
+            let folder = fs::canonicalize(folder.unwrap_or(Path::new("."))).ok()?;
+            Some(folder.join(path.file_name()?))
+        }
+    }
 }
 
 impl Args {
@@ -203,9 +237,15 @@ impl Args {
                 }
                 continue;
             }
+            // `-` would become the name of a file; `./-` names one that is really called that.
+            let option = if OUTPUTS.contains(&flag.as_str()) {
+                "-"
+            } else {
+                "--"
+            };
             let val = it
                 .next()
-                .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                .filter(|s| !s.is_empty() && !s.starts_with(option))
                 .ok_or_else(|| format!("missing value for {flag}"))?;
             if flag == "--feature" {
                 a.features.push(val);
@@ -215,7 +255,39 @@ impl Args {
                 return Err(format!("duplicate {flag}"));
             }
         }
+        a.check_outputs(&[])?;
         Ok(a)
+    }
+
+    /// Refuses an output that would destroy an input, a file that the traced command
+    /// names, or another output.
+    fn check_outputs(&self, command: &[String]) -> Result<()> {
+        let value = |flag: &str| self.values.get(flag).map(String::as_str);
+        let repo = Path::new(value("--repo").unwrap_or("."));
+        let workdir = repo.join(value("--cwd").unwrap_or("."));
+        let mut taken: Vec<(PathBuf, String)> = INPUTS
+            .iter()
+            .filter_map(|flag| value(flag).map(PathBuf::from))
+            .chain(value("--selector-cmd").map(|cmd| repo.join(cmd)))
+            .filter_map(|path| Some((file_id(&path)?, "is an input file".into())))
+            .chain(command.iter().filter_map(|word| {
+                Some((
+                    file_id(&workdir.join(word))?,
+                    "is a file the command names".into(),
+                ))
+            }))
+            .collect();
+        for flag in OUTPUTS {
+            let Some(path) = value(flag) else { continue };
+            let Some(id) = file_id(Path::new(path)) else {
+                continue;
+            };
+            if let Some((_, why)) = taken.iter().find(|(other, _)| *other == id) {
+                return Err(format!("{flag} {path} {why}; write it somewhere else"));
+            }
+            taken.push((id, format!("names the same file as {flag}")));
+        }
+        Ok(())
     }
 
     /// Parse for a mode that works on captures rather than on the whole manifest.
@@ -776,6 +848,7 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
     }
 
     let mut args = Args::parse_capture(flag_args.into_iter())?;
+    args.check_outputs(cmd_args)?;
     let keep_trace = args
         .values
         .remove("--keep-trace")
@@ -1119,7 +1192,7 @@ fn write_failure_receipts(command: &str, args: &[OsString], report: &Report) {
         };
         if let Some(path) = pair[1].to_str()
             && !path.is_empty()
-            && !path.starts_with("--")
+            && !path.starts_with('-')
             && replaceable(path, kind)
             && let Err(e) = write_output(path, &format!("{text}\n"))
         {

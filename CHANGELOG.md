@@ -6,6 +6,8 @@
 
 A report that cannot be written to standard output is an error with exit code 2, and requested receipts say `unknown`. On a full disk the command used to stop with a panic message. A reader that leaves early, such as `head`, does not change the exit code.
 
+An output never replaces an input file. `skiptrace audit ... --rules rules.yml --html rules.yml` used to write its page over the rules. A file that the traced command names, two outputs that name one file and `-` as a file name are errors with exit code 2 too.
+
 A run that fails puts its `unknown` receipt in a new file or over an earlier report, and leaves any other file alone. A mistyped command line used to overwrite whatever file it named after `--evidence` or `--sarif`. A mistyped subcommand now retires an older report too, which used to stay there and say `pass`.
 
 Errors print the names in them with escapes for control characters, line breaks and characters that reorder text. A path or a field of an observation used to reach the terminal as it was.
