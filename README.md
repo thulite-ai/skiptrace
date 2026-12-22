@@ -39,11 +39,11 @@ $ skiptrace run --repo examples/rust-paths \
     --job check --rules examples/rust-paths/filters.yml \
     --explain --suggest --ghosts --html audit.html \
     -- cargo check --offline --locked --target-dir /tmp/rust-paths-target
-MISS: job check opened Cargo.lock, but changing Cargo.lock does not select check (revision head, features [])
+MISS: job check opened Cargo.lock, but changing Cargo.lock does not select check (revision b100a47364b58542603bece05fa1a51ebc4130b5, features [])
   reason: no rule matched for job check
-MISS: job check opened Cargo.toml, but changing Cargo.toml does not select check (revision head, features [])
+MISS: job check opened Cargo.toml, but changing Cargo.toml does not select check (revision b100a47364b58542603bece05fa1a51ebc4130b5, features [])
   reason: no rule matched for job check
-MISS: job check opened assets/banner.txt, but changing assets/banner.txt does not select check (revision head, features [])
+MISS: job check opened assets/banner.txt, but changing assets/banner.txt does not select check (revision b100a47364b58542603bece05fa1a51ebc4130b5, features [])
   reason: no rule matched for job check
 GHOST MISS: job check probed .cargo/config (ENOENT); creating this directory/path would NOT trigger job check
   reason: no rule matched for job check
@@ -55,12 +55,16 @@ GHOST MISS: job check probed build.rs (ENOENT); creating this file would NOT tri
   reason: no rule matched for job check
 GHOST MISS: job check probed examples (ENOENT); creating this directory/path would NOT trigger job check
   reason: no rule matched for job check
+GHOST MISS: job check probed rust-toolchain (ENOENT); creating this directory/path would NOT trigger job check
+  reason: no rule matched for job check
+GHOST MISS: job check probed rust-toolchain.toml (ENOENT); creating this file would NOT trigger job check
+  reason: no rule matched for job check
 suggested rules:
   check:
     - 'Cargo.lock'
     - 'Cargo.toml'
     - 'assets/banner.txt'
-Before: 3 misses -> After: 0 misses (ghosts still uncovered: 5)
+Before: 3 misses -> After: 0 misses (ghosts still uncovered: 7)
 Additional tracked paths selected: 3 (0 collateral)
 optional ghost rules (if you also want to cover ENOENT probes):
   check:
@@ -68,7 +72,9 @@ optional ghost rules (if you also want to cover ENOENT probes):
     - 'benches'
     - 'build.rs'
     - 'examples'
-checked 5 paths, covered 2, misses 3, unknown traces 0, absent 0, incomplete 0, ghost checked 8, ghost misses 5
+    - 'rust-toolchain'
+    - 'rust-toolchain.toml'
+checked 5 paths, covered 2, misses 3, unknown traces 0, absent 0, incomplete 0, ghost checked 10, ghost misses 7
 $ echo $?
 1
 ```
