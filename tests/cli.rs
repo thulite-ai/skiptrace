@@ -3085,3 +3085,54 @@ fn a_hostile_name_does_not_reach_the_terminal() {
         assert_eq!(text.contains("\nUsage:\n"), help, "{text}");
     }
 }
+
+/// A tag of the action names one version, and an installed program can have another.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_action_runs_the_version_its_tag_names() {
+    let f = Fixture::new();
+    let action = include_str!("../action.yml");
+    let start = action.find("        resolve_skiptrace() {").unwrap();
+    let end = start + action[start..].find("\n        }\n").unwrap();
+    let script = format!(
+        "set -euo pipefail\n{}\n}}\nresolve_skiptrace",
+        &action[start..end]
+    );
+    fs::create_dir(f.0.join("bin")).unwrap();
+    f.script("bin/skiptrace", "#!/bin/sh\necho skiptrace 1.2.3\n");
+    f.script("bin/curl", "#!/bin/sh\necho \"$2\" >> asked\nexit 1\n");
+    f.script("bin/cargo", "#!/bin/sh\n");
+    f.write("Cargo.toml", "version = \"1.2.4\"\n");
+    let bin = f.0.join("bin");
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let installed = bin.join("skiptrace").display().to_string();
+    let built = format!("{}/skiptrace-target/release/skiptrace", f.0.display());
+    for (tag, wanted, used) in [
+        ("v1.2.3", "", &installed),
+        ("v1.2.4", "", &built),
+        ("v1", "", &built),
+        ("main", "", &installed),
+        ("", "", &installed),
+        ("v1.2.4", installed.as_str(), &installed),
+    ] {
+        let _ = fs::remove_file(f.0.join("asked"));
+        let out = Command::new("bash")
+            .args(["-c", &script])
+            .current_dir(&f.0)
+            .env("PATH", &path)
+            .env("INPUT_BIN", wanted)
+            .env("RUNNER_TEMP", &f.0)
+            .env("GITHUB_ACTION_PATH", &f.0)
+            .env("GITHUB_ACTION_REF", tag)
+            .env_remove("GITHUB_ACTION_REPOSITORY")
+            .output()
+            .unwrap();
+        assert_eq!(check(out, 0).trim(), used, "{tag} {wanted}");
+        let asked = fs::read_to_string(f.0.join("asked")).unwrap_or_default();
+        assert_eq!(
+            asked.contains(&format!("/download/{tag}/")),
+            used == &built,
+            "{asked}"
+        );
+    }
+}

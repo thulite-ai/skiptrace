@@ -102,7 +102,7 @@ inputs:
     required: false
     default: ''
   skiptrace-bin:
-    description: 'Optional path to an existing skiptrace binary (auto-downloads verified release tarball if omitted)'
+    description: 'Optional path to an existing skiptrace binary (if omitted: one on PATH that has the version of the action tag, else the verified release)'
     required: false
     default: ''
 
@@ -183,8 +183,14 @@ runs:
               return 2
             fi
           elif command -v skiptrace >/dev/null 2>&1; then
-            command -v skiptrace
-            return 0
+            # A tag names one version. Another one can give another verdict.
+            local installed
+            installed="$(skiptrace --version || true)"
+            if [[ ! "${GITHUB_ACTION_REF:-}" =~ ^v[0-9] ]] || [ "$installed" = "skiptrace ${GITHUB_ACTION_REF#v}" ]; then
+              command -v skiptrace
+              return 0
+            fi
+            echo "skiptrace action: ${installed:-the skiptrace} on PATH is not ${GITHUB_ACTION_REF}, so the release is used" >&2
           fi
 
           local arch target tag repo url tmpdir archive ver

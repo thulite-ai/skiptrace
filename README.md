@@ -290,7 +290,7 @@ skiptrace audit --repo . --observations runs.jsonl \
 
 ### GitHub Actions (`action.yml`)
 
-Use the repository's composite action to run `skiptrace` in CI. It automatically downloads the `SHA256SUMS`-verified prebuilt release tarball for the action ref (falling back to an offline build from `$GITHUB_ACTION_PATH`), ensures `strace` is installed on Ubuntu runners, emits `::error` annotations on misses, and writes HTML, `thulite-evidence-v1`, and SARIF artifacts:
+Use the repository's composite action to run `skiptrace` in CI. It automatically downloads the `SHA256SUMS`-verified prebuilt release tarball for the action ref (falling back to an offline build from `$GITHUB_ACTION_PATH`), ensures `strace` is installed on Ubuntu runners, emits `::error` annotations on misses, and writes HTML, `thulite-evidence-v1`, and SARIF artifacts. With a tag such as `v0.3.0`, a `skiptrace` on `PATH` is used only when it has that version. With a branch or a commit, one on `PATH` is used as it is. `skiptrace-bin` names one that is always used:
 
 ```yaml
 - name: Audit CI path filters
