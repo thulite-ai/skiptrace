@@ -7,7 +7,7 @@ pub mod util;
 pub const BANNER: &str = include_str!("../assets/banner.txt");
 
 pub fn greeting(name: &str) -> String {
-    format!("{} — {}", BANNER.trim(), util::normalize_label(name))
+    format!("{}: {}", BANNER.trim(), util::normalize_label(name))
 }
 
 #[cfg(test)]

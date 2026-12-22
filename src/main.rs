@@ -38,7 +38,7 @@ const STRACE_ARGS: [&str; 9] = [
     "-o",
 ];
 
-const HELP: &str = "skiptrace — Find CI path filters that miss files a job actually reads.
+const HELP: &str = "skiptrace: find CI path filters that miss files a job actually reads.
 Traces real commands under Linux strace (or audits saved JSONL observations)
 and reports uncovered reads, ENOENT ghost probes, and repo-wide blind spots.
 

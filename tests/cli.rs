@@ -2270,7 +2270,7 @@ fn cli_version_help_unknown_subcommand_and_not_git_root_errors() {
     }
 
     let help = check(Command::new(BIN).arg("--help").output().unwrap(), 0);
-    assert!(help.starts_with("skiptrace — "), "{help}");
+    assert!(help.starts_with("skiptrace: "), "{help}");
     assert!(help.contains("Example:\n  skiptrace run "), "{help}");
     assert!(help.contains("Exit codes:"), "{help}");
 

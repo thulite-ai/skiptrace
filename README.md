@@ -83,7 +83,7 @@ release page and check it with `sha256sum -c SHA256SUMS --ignore-missing`.
 
 Run these examples from the repository root with `skiptrace` on your PATH. The audit reads a saved trace.
 
-- **`examples/quick-demo/`** — minimal pre-captured JSONL observation audit:
+- **`examples/quick-demo/`**: minimal pre-captured JSONL observation audit:
 
 ```console
 $ skiptrace audit \
@@ -110,7 +110,7 @@ optional ghost rules (if you also want to cover ENOENT probes):
 checked 2 paths, covered 1, misses 1, unknown traces 0, absent 0, incomplete 0, ghost checked 2, ghost misses 2
 ```
 
-- **`examples/rust-paths/`** — self-contained zero-dependency multi-job Rust crate (`check`, `test`, `docs`, `bench`) with `Cargo.toml`, `Cargo.lock`, `src/lib.rs`, `src/util.rs`, `assets/`, `docs/`, `filters.yml`, and `.github/workflows/ci.yml` for both `skiptrace blind-spots --html` and live Linux `skiptrace run --html -- cargo check`.
+- **`examples/rust-paths/`**: self-contained zero-dependency multi-job Rust crate (`check`, `test`, `docs`, `bench`) with `Cargo.toml`, `Cargo.lock`, `src/lib.rs`, `src/util.rs`, `assets/`, `docs/`, `filters.yml`, and `.github/workflows/ci.yml` for both `skiptrace blind-spots --html` and live Linux `skiptrace run --html -- cargo check`.
 
 ## One-command Linux capture (`skiptrace run`)
 
@@ -321,9 +321,9 @@ Import it via `skiptrace observe --repo . --trace FILE --job ID --revision REV [
 
 ## Exit status
 
-- **0** — all checked tracked inputs were covered (and all ghost probes covered when `--fail-on-ghosts` is active); for `observe` / capture-only `run`, import succeeded.
-- **1** — at least one checked tracked input was missed by its selector (or an uncovered ghost probe with `--fail-on-ghosts`, or a blind spot with `--fail-on-blind-spots`).
-- **2** — invalid usage, parse/extraction error, incomplete trace (including file access that `strace` cannot name), selector error, or strict evidence gap (`--strict`, `--require-job`, `--min-paths`). Exit `2` always takes precedence over a miss; counterexamples from checked inputs remain in the report.
+- **0**: all checked tracked inputs were covered (and all ghost probes covered when `--fail-on-ghosts` is active); for `observe` / capture-only `run`, import succeeded.
+- **1**: at least one checked tracked input was missed by its selector (or an uncovered ghost probe with `--fail-on-ghosts`, or a blind spot with `--fail-on-blind-spots`).
+- **2**: invalid usage, parse/extraction error, incomplete trace (including file access that `strace` cannot name), selector error, or strict evidence gap (`--strict`, `--require-job`, `--min-paths`). Exit `2` always takes precedence over a miss; counterexamples from checked inputs remain in the report.
 
 ## Rust library
 
