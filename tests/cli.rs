@@ -1319,6 +1319,57 @@ jobs:
     );
 }
 
+/// An answer that cannot be stored must not pass, and `| head` must not change the verdict.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_write_is_an_error_and_an_early_reader_is_not() {
+    let f = Fixture::new();
+    let receipt = f.0.join("receipt.json");
+    let demo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/quick-demo");
+    let audit = "audit --repo . --manifest manifest.txt --observations observations.jsonl";
+    let full = || fs::File::options().write(true).open("/dev/full").unwrap();
+    for (line, verdict) in [
+        ("--help", 0),
+        ("--version", 0),
+        ("extract-rules --dorny-filters filters.yml", 0),
+        (
+            "blind-spots --repo . --manifest manifest.txt --rules filters.yml",
+            0,
+        ),
+        (&format!("{audit} --rules filters.yml"), 1),
+        (&format!("{audit} --rules filters.yml --json"), 1),
+    ] {
+        let mut command = Command::new(BIN);
+        command.current_dir(&demo).args(line.split(' '));
+        if verdict == 1 {
+            command.arg("--evidence").arg(&receipt);
+        }
+        let out = command.stdout(full()).output().unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{line}: {err}");
+        assert!(
+            err.starts_with("skiptrace: write to stdout: "),
+            "{line}: {err}"
+        );
+        if verdict == 1 {
+            let stored = fs::read_to_string(&receipt).unwrap();
+            assert!(stored.contains(r#""outcome":"unknown""#), "{stored}");
+        }
+        let status = command.stderr(full()).status().unwrap();
+        assert_eq!(status.code(), Some(2), "{line}");
+
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = command
+            .stdout(writer)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(verdict), "{line}");
+        assert!(out.stderr.is_empty(), "{line}: {:?}", out.stderr);
+    }
+}
+
 #[test]
 fn quick_demo_runs_without_strace() {
     let demo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/quick-demo");

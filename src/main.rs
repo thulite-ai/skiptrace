@@ -1,4 +1,9 @@
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "these macros panic when a write fails"
+)]
 use skiptrace::{
     AuditOptions, External, GlobDialect, JobSpec, Observation, Policy, PredicateQuantifier, Report,
     Repository, Result, Rules, Selector, WorkflowEvent, audit_with_options, blind_spots,
@@ -10,7 +15,7 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{IsTerminal, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     sync::mpsc,
@@ -450,6 +455,20 @@ fn inherited_inputs(_: &Repository) -> BTreeSet<String> {
     BTreeSet::new()
 }
 
+/// Writes an answer to stdout. A reader that left early, such as `head`, is not an error.
+fn print_out(text: &str) -> Result<()> {
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(format!("write to stdout: {e}")),
+        _ => Ok(()),
+    }
+}
+
+/// Writes a message to stderr. If that fails too, the exit code still tells.
+fn print_err(text: &str) {
+    let _ = writeln!(io::stderr(), "{text}");
+}
+
 fn write_output(path: &str, contents: &str) -> Result<()> {
     fs::write(path, contents).map_err(|e| format!("write {path}: {e}"))
 }
@@ -708,14 +727,12 @@ impl AuditPlan {
         if let Some(path) = &self.sarif_path {
             write_output(path, &format!("{}\n", to_sarif(&report)))?;
         }
-        println!(
-            "{}",
-            if flags.json {
-                report.to_json()
-            } else {
-                report.text_styled(use_color())
-            }
-        );
+        let text = if flags.json {
+            report.to_json()
+        } else {
+            report.text_styled(use_color())
+        };
+        print_out(&format!("{text}\n"))?;
         Ok(report.exit_code())
     }
 }
@@ -893,10 +910,10 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
         return plan.finish("run", &repo, &[obs], Vec::new(), issue, inputs);
     }
     if out_path.is_none() {
-        print!("{row}");
+        print_out(&row)?;
     }
     if let Some(e) = issue {
-        eprintln!("unknown: {e}");
+        print_err(&format!("unknown: {e}"));
         return Ok(2);
     }
     Ok(0)
@@ -951,14 +968,12 @@ fn blind_spots_report(mut args: Args) -> Result<u8> {
         let text = blind_spots_evidence(&matrix, args.fail_on_blind_spots, &meta);
         write_output(&path, &format!("{text}\n"))?;
     }
-    println!(
-        "{}",
-        if json {
-            matrix.to_json()
-        } else {
-            matrix.text_styled(use_color())
-        }
-    );
+    let text = if json {
+        matrix.to_json()
+    } else {
+        matrix.text_styled(use_color())
+    };
+    print_out(&format!("{text}\n"))?;
     Ok(u8::from(
         args.fail_on_blind_spots && matrix.blind_count() > 0,
     ))
@@ -987,7 +1002,7 @@ fn extract_rules(mut args: Args) -> Result<u8> {
     );
     match out_path {
         Some(path) => write_output(&path, &text)?,
-        None => print!("{text}"),
+        None => print_out(&text)?,
     }
     Ok(0)
 }
@@ -998,11 +1013,11 @@ fn run(mut it: impl Iterator<Item = String>) -> Result<u8> {
     };
     match mode.as_str() {
         "--help" | "-h" | "help" => {
-            println!("{HELP}");
+            print_out(&format!("{HELP}\n"))?;
             return Ok(0);
         }
         "--version" | "-V" => {
-            println!("skiptrace {}", env!("CARGO_PKG_VERSION"));
+            print_out(concat!("skiptrace ", env!("CARGO_PKG_VERSION"), "\n"))?;
             return Ok(0);
         }
         "run" => return run_capture(it.collect()),
@@ -1056,10 +1071,10 @@ fn run(mut it: impl Iterator<Item = String>) -> Result<u8> {
         if let Some(path) = out_path {
             write_output(&path, &format!("{}\n", runs[0].to_json()))?;
         } else {
-            println!("{}", runs[0].to_json());
+            print_out(&format!("{}\n", runs[0].to_json()))?;
         }
         if let Some(e) = issue {
-            eprintln!("unknown: {e}");
+            print_err(&format!("unknown: {e}"));
             return Ok(2);
         }
         return Ok(0);
@@ -1089,7 +1104,7 @@ fn write_failure_receipts(command: &str, args: &[OsString], report: &Report) {
         if let Some(path) = requested_path(args, flag)
             && let Err(e) = write_output(&path, &format!("{text}\n"))
         {
-            eprintln!("skiptrace: {e}");
+            print_err(&format!("skiptrace: {e}"));
         }
     }
 }
@@ -1118,10 +1133,10 @@ fn main() -> ExitCode {
             if !command.is_empty() {
                 write_failure_receipts(&command, &own, &report);
             }
-            if matches!(command.as_str(), "audit" | "run") && own.iter().any(|a| a == "--json") {
-                println!("{}", report.to_json());
-            } else {
-                eprintln!("skiptrace: {}", report.errors[0]);
+            let json =
+                matches!(command.as_str(), "audit" | "run") && own.iter().any(|a| a == "--json");
+            if !json || print_out(&format!("{}\n", report.to_json())).is_err() {
+                print_err(&format!("skiptrace: {}", report.errors[0]));
             }
             ExitCode::from(2)
         }
