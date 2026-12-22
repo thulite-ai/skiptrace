@@ -18,6 +18,8 @@ A tracked file now counts as read when the command reads it under another name: 
 
 Filters of `dorny/paths-filter` agree with the action in more cases. `*.*` and `{a.*,b}` do not select a file whose name ends with a period. `{+a,b}`, which the action never matches, is refused, and so is a doubled `+`, `$` or `^` in a pattern without a slash, such as `lib*.c++`, which the action reads as a regular expression.
 
+SARIF names a file as a URI. A space, `#` or `%` in a path used to be written as it was, so a code scanning page could not find the file.
+
 `--ghosts` no longer stops with a panic message when the command looked for a file whose name starts with a letter such as `é`. An optional rule for a directory such as `!a` used to read `'!a/**'`, which leaves the directory out, and is now escaped or refused. A suggestion for a path with invisible characters is refused.
 
 `skiptrace run` works with Node.js and CMake on current kernels. Their event loop opens an io_uring, which made every such trace incomplete. The command now gets `ENOSYS` for `io_uring_setup` and falls back to calls the trace shows.

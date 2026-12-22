@@ -243,6 +243,20 @@ pub fn blind_spots_evidence(blind: &BlindSpots, gate: bool, meta: &EvidenceMeta)
     )
 }
 
+/// A repository path as a URI reference, so that a space, `#` or `%` in a name
+/// keeps its meaning.
+fn path_uri(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-_.~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// Serialize an audit [`Report`] into SARIF 2.1.0.
 ///
 /// Sets `invocations[0].executionSuccessful` to `false` whenever the audit
@@ -310,7 +324,7 @@ pub fn to_sarif(report: &Report) -> String {
         results.push(format!(
             "{{\"ruleId\":\"SKIPTRACE001\",\"level\":\"error\",\"message\":{{\"text\":{}}},\"locations\":[{{\"physicalLocation\":{{\"artifactLocation\":{{\"uri\":{}}}}}}}],\"properties\":{{\"job_id\":{},\"revision\":{},\"feature_set\":{}{reason_prop}}}}}",
             json::quote(&msg),
-            json::quote(&w.path),
+            json::quote(&path_uri(&w.path)),
             json::quote(&w.job_id),
             json::quote(&w.revision),
             json::array(&w.feature_set)
@@ -341,7 +355,7 @@ pub fn to_sarif(report: &Report) -> String {
             "{{\"ruleId\":\"SKIPTRACE002\",\"level\":{},\"message\":{{\"text\":{}}},\"locations\":[{{\"physicalLocation\":{{\"artifactLocation\":{{\"uri\":{}}}}}}}],\"properties\":{{\"job_id\":{},\"revision\":{},\"feature_set\":{},\"ghost\":true{reason_prop}}}}}",
             json::quote(level),
             json::quote(&msg),
-            json::quote(&g.path),
+            json::quote(&path_uri(&g.path)),
             json::quote(&g.job_id),
             json::quote(&g.revision),
             json::array(&g.feature_set)
@@ -429,7 +443,7 @@ mod tests {
             revision: "abc".into(),
             job_id: "build".into(),
             feature_set: Vec::new(),
-            path: "assets/menu.font".into(),
+            path: "assets/50% é#1.font".into(),
             reason: Some(MatchReason::NoMatchingRule),
         });
         let ev_miss = to_thulite_evidence_v1(&pass, &meta);
@@ -438,6 +452,7 @@ mod tests {
         let sarif_miss = to_sarif(&pass);
         assert!(sarif_miss.contains(r#""executionSuccessful":true"#));
         assert!(sarif_miss.contains(r#""ruleId":"SKIPTRACE001""#));
+        assert!(sarif_miss.contains(r#""uri":"assets/50%25%20%C3%A9%231.font""#));
 
         pass.evidence_gaps.push("absent job pkg".into());
         let ev_unknown = to_thulite_evidence_v1(&pass, &meta);
