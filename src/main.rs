@@ -347,6 +347,12 @@ struct TracePipe {
 }
 
 impl TracePipe {
+    #[cfg(not(unix))]
+    fn open() -> Result<Self> {
+        Err("skiptrace run needs Linux".into())
+    }
+
+    #[cfg(unix)]
     fn open() -> Result<Self> {
         let (mut reader, writer) = std::io::pipe().map_err(|e| format!("trace pipe: {e}"))?;
         let writer = fs::File::from(std::os::fd::OwnedFd::from(writer));
