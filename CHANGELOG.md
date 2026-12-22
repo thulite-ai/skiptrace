@@ -12,6 +12,8 @@ A tracked file that the command inherits as standard input, as in `skiptrace run
 
 The HTML reports print paths and commands as typed, without joining characters such as `->`, and their transitions stop when the reader asks for reduced motion.
 
+The claims in an evidence bundle count in plain words, such as `job filters miss 1 observed tracked input`.
+
 ## 0.2.1 · 2026-12-19
 
 Preview how a filter would handle recorded reads and missing paths. Projections count distinct job and path pairs. Incomplete evidence suppresses the preview.

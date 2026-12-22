@@ -592,7 +592,7 @@ fn blind_tier_label(path: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn plural(n: usize, singular: &str, plural_word: &str) -> String {
+pub(crate) fn plural(n: usize, singular: &str, plural_word: &str) -> String {
     if n == 1 {
         format!("{n} {singular}")
     } else {

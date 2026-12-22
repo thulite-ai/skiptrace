@@ -1,5 +1,6 @@
 //! Replay-verified literal rule suggestions and optional ghost-probe rule tiers.
 
+use crate::html::plural;
 use crate::{GhostWitness, Observation, Repository, Rules, Witness, audit};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -195,7 +196,12 @@ pub(crate) fn compute_suggestion(
                 job_id: String::from("*"),
                 path: String::from("*"),
                 reason: format!(
-                    "literal suggestion unexpectedly selected {collateral_tracked_paths} collateral tracked path(s)"
+                    "literal suggestion unexpectedly selected {}",
+                    plural(
+                        collateral_tracked_paths,
+                        "collateral tracked path",
+                        "collateral tracked paths"
+                    )
                 ),
             }],
             ghosts_checked: check_ghosts,

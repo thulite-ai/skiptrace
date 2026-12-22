@@ -1,5 +1,6 @@
 //! Machine-readable evidence (`thulite-evidence-v1`) and SARIF 2.1.0 emitters.
 
+use crate::html::plural;
 use crate::{BlindSpots, GhostWitness, Report, Witness, ghost_subject_kind, json, sha256};
 
 /// One input or output bound to a receipt by digest.
@@ -112,28 +113,36 @@ pub fn to_thulite_evidence_v1(report: &Report, meta: &EvidenceMeta) -> String {
     let mut claims = Vec::new();
     if complete && report.misses.is_empty() {
         claims.push(format!(
-            "all {} observed tracked input(s) are selected by their job filter",
+            "job filters select every observed tracked input ({})",
             report.checked_paths
         ));
     }
     // A witnessed miss stands on its own, whatever else went wrong.
     if !report.misses.is_empty() {
         claims.push(format!(
-            "{} observed tracked input(s) are not selected by their job filter",
-            report.misses.len()
+            "job filters miss {}",
+            plural(
+                report.misses.len(),
+                "observed tracked input",
+                "observed tracked inputs"
+            )
         ));
     }
     if report.check_ghosts {
         if complete && report.ghost_misses.is_empty() {
             claims.push(format!(
-                "all {} probed missing path(s) are selected by their job filter",
+                "job filters select every probed missing path ({})",
                 report.checked_ghost_paths
             ));
         }
         if !report.ghost_misses.is_empty() {
             claims.push(format!(
-                "{} probed missing path(s) are not selected by their job filter",
-                report.ghost_misses.len()
+                "job filters miss {}",
+                plural(
+                    report.ghost_misses.len(),
+                    "probed missing path",
+                    "probed missing paths"
+                )
             ));
         }
     }
@@ -215,11 +224,14 @@ pub fn blind_spots_evidence(blind: &BlindSpots, gate: bool, meta: &EvidenceMeta)
         code,
         &[
             format!(
-                "{} of {} tracked file(s) are selected by at least one job filter",
+                "job filters select {} of {}",
                 blind.covered_files(),
-                blind.tracked_files()
+                plural(blind.tracked_files(), "tracked file", "tracked files")
             ),
-            format!("{count} tracked file(s) are selected by no job filter"),
+            format!(
+                "no job filter selects {}",
+                plural(count, "tracked file", "tracked files")
+            ),
         ],
         &[
             NO_SKIP,
