@@ -203,10 +203,11 @@ fn compile_group(group: &Group, quantifier: PredicateQuantifier) -> Result<Vec<R
     let mut negative = Vec::new();
     for (line, raw) in &group.patterns {
         let (list, pattern) = match raw.strip_prefix('!') {
-            Some(rest) => (&mut negative, rest),
-            None => (&mut positive, raw.as_str()),
+            Some(rest) => (&mut negative, Ok(rest)),
+            None => (&mut positive, shortcut(raw)),
         };
-        let expanded = expand_pattern(pattern)
+        let expanded = pattern
+            .and_then(expand_pattern)
             .map_err(|reason| format!("unsupported filter {raw:?} at line {line}: {reason}"))?;
         list.push((*line, expanded));
     }
@@ -262,6 +263,25 @@ fn compile_group(group: &Group, quantifier: PredicateQuantifier) -> Result<Vec<R
     Ok(entries)
 }
 
+/// What picomatch reads differently because it takes a shortcut for short
+/// patterns. A pattern behind `!` takes none.
+fn shortcut(pattern: &str) -> Result<&str> {
+    match pattern {
+        // These two want something behind the period.
+        "*.*" => Ok("*.?*"),
+        "**/*.*" => Ok("**/*.?*"),
+        // Without a `/`, only the first sign of a run is escaped: `a++` is a
+        // regular expression for one `+` or more.
+        p if !p.starts_with('*')
+            && !p.contains(['/', '[', ']', '{', '}', '"'])
+            && ["++", "$$", "^^"].iter().any(|run| p.contains(run)) =>
+        {
+            Err("picomatch reads a doubled '+', '$' or '^' as a regular expression here".into())
+        }
+        p => Ok(p),
+    }
+}
+
 /// Check that a picomatch pattern stays within the syntax that has the same
 /// meaning in the default dialect, expanding `{a,b}` alternatives.
 fn expand_pattern(pattern: &str) -> Result<Vec<String>> {
@@ -295,10 +315,22 @@ fn expand_pattern(pattern: &str) -> Result<Vec<String>> {
             || body.contains("**")
             || body.contains("..")
             || choices.iter().any(|c| c.is_empty())
+            || body.starts_with('+')
             || after.starts_with('+')
         {
             return Err("unsupported brace expression".into());
         }
+        // A name that ends with `.*` between braces needs something behind the
+        // period: `{a.*,b}` does not match `a.`, and `a.*` does.
+        let ends = after.is_empty() || after.starts_with('/');
+        let choices: Vec<String> = choices
+            .iter()
+            .map(|c| match c.strip_suffix(".*") {
+                Some(stem) if ends => format!("{stem}.?*"),
+                _ => (*c).to_owned(),
+            })
+            .map(|c| c.replace(".*/", ".?*/"))
+            .collect();
         if done.len() * choices.len() > MAX_BRACE_PATTERNS {
             return Err("too many brace alternatives".into());
         }
@@ -712,6 +744,20 @@ mod tests {
             ("**/*", ".github/x", true),
             ("*.js", ".js", true),
             ("src/?", "src/ab", false),
+            ("*.*", "a.", false),
+            ("*.*", "a.b", true),
+            ("**/*.*", "a/b.", false),
+            ("**/*.*", ".b", true),
+            ("a/*.*", "a/b.", true),
+            ("!*.*", "a.", false),
+            ("a.*", "a.", true),
+            ("{a.*,b}", "a.", false),
+            ("{a.*,b}", "a.c", true),
+            ("{a.*,b}/c", "a./c", false),
+            ("{a.*/c,b}", "a./c", false),
+            ("{a.*,b}c", "a.c", true),
+            ("c++/*", "c++/a", true),
+            ("*.c++", "a.c++", true),
         ] {
             let rules = file(&format!("g:\n  - '{pattern}'\n")).unwrap();
             assert_eq!(selected(&rules, "g", path), want, "{pattern} {path}");
@@ -770,6 +816,8 @@ mod tests {
             "a:\n  - 'src/{a,b'\n",
             "a:\n  - '{src/**,docs/**}'\n",
             "a:\n  - 'src/*{a,*}'\n",
+            "a:\n  - 'src/{+a,b}'\n",
+            "a:\n  - 'lib*.c++'\n",
             "a:\n  - './src/**'\n",
             "a:\n  - 'src/'\n",
             "a:\n  - ' src/**'\n",

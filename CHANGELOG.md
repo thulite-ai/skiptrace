@@ -16,6 +16,8 @@ A path such as `##[add-mask]a` or `::error::b` is printed with an escape, so tha
 
 A tracked file now counts as read when the command reads it under another name: after a rename of the file or of a directory above it, through a hard link, or through a symlink that is gone again. These runs used to report a complete trace without the file. The strace filter gains `rename`, `renameat`, `renameat2`, `link`, `linkat`, `symlink` and `symlinkat`.
 
+Filters of `dorny/paths-filter` agree with the action in more cases. `*.*` and `{a.*,b}` do not select a file whose name ends with a period. `{+a,b}`, which the action never matches, is refused, and so is a doubled `+`, `$` or `^` in a pattern without a slash, such as `lib*.c++`, which the action reads as a regular expression.
+
 `--ghosts` no longer stops with a panic message when the command looked for a file whose name starts with a letter such as `é`. An optional rule for a directory such as `!a` used to read `'!a/**'`, which leaves the directory out, and is now escaped or refused. A suggestion for a path with invisible characters is refused.
 
 `skiptrace run` works with Node.js and CMake on current kernels. Their event loop opens an io_uring, which made every such trace incomplete. The command now gets `ENOSYS` for `io_uring_setup` and falls back to calls the trace shows.
