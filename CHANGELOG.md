@@ -10,6 +10,12 @@ A tracked file now counts as read when the command reads it under another name: 
 
 A tracked file that the command inherits as standard input, as in `skiptrace run ... -- wc -l < data.csv`, counts as read.
 
+`--github-workflow` refuses a dynamic path-filter action in a step that begins at the column of `steps:`, or that is written in braces. It used to miss both and report full coverage for the job.
+
+The workflow reader accepts more of what GitHub does: a list of event names under `on:`, `push: {}` and other settings in braces on one line, a list at the column of its own event, as in `schedule:`, a single pattern after `paths:`, and an apostrophe in a step's name. A file may start with a byte order mark.
+
+A `dorny/paths-filter` pattern with both a range and a comma in braces, such as `{1..3,x}`, is refused, since the action reads it in its own way.
+
 The HTML reports print paths and commands as typed, without joining characters such as `->`, and their transitions stop when the reader asks for reduced motion. The header and panels are solid, so nothing behind them is blurred.
 
 The claims in an evidence bundle count in plain words, such as `job filters miss 1 observed tracked input`.

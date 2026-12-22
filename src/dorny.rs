@@ -13,8 +13,8 @@ use crate::{
     valid_job,
     workflow::{
         check_plain_line, is_blank, is_block_scalar_header, is_sequence_item, leading_spaces,
-        parse_flow_list, parse_yaml_scalar, refuse_node_syntax, split_key_value,
-        strip_yaml_comment, unquote_key,
+        parse_flow_list, parse_yaml_scalar, refuse_node_syntax, refuse_other_line_breaks,
+        split_key_value, strip_yaml_comment, unquote_key,
     },
 };
 use std::collections::BTreeMap;
@@ -62,6 +62,8 @@ struct Group {
 /// `quantifier` applies to a filters file, where it defaults to
 /// [`PredicateQuantifier::Some`]. A workflow states its own.
 pub fn extract_dorny_filters(text: &str, quantifier: Option<PredicateQuantifier>) -> Result<Rules> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    refuse_other_line_breaks(text)?;
     let mut jobs = BTreeMap::new();
     let mut sealed = Vec::new();
     let sources = if is_workflow(text) {
@@ -291,6 +293,7 @@ fn expand_pattern(pattern: &str) -> Result<Vec<String>> {
         if choices.len() < 2
             || body.contains(['{', '\\'])
             || body.contains("**")
+            || body.contains("..")
             || choices.iter().any(|c| c.is_empty())
             || after.starts_with('+')
         {
@@ -361,7 +364,15 @@ fn nodes(text: &str) -> Result<Vec<Node<'_>>> {
         let dash = is_sequence_item(clean);
         let item = if dash { clean[1..].trim_start() } else { clean };
         let col = indent + clean.len() - item.len();
-        let (key, val) = split_key_value(item).map_or(("", item), |(k, v)| (unquote_key(k), v));
+        let (raw_key, val) = split_key_value(item).unwrap_or(("", item));
+        if item == "?"
+            || item.starts_with("? ")
+            || item.starts_with("?\t")
+            || (raw_key.starts_with('"') && raw_key.contains('\\'))
+        {
+            return Err(format!("unsupported YAML mapping at line {line}"));
+        }
+        let key = unquote_key(raw_key);
         if is_block_scalar_header(val) {
             block_col = Some(if key.is_empty() { indent } else { col });
         }
@@ -753,6 +764,7 @@ mod tests {
             "a:\n  - 'src/**.js'\n",
             "a:\n  - 'src/{a,{b,c}}'\n",
             "a:\n  - 'src/{1..3}'\n",
+            "a:\n  - 'src/{1..3,x}'\n",
             "a:\n  - 'src/{a,}'\n",
             "a:\n  - 'src/a}'\n",
             "a:\n  - 'src/{a,b'\n",
@@ -839,6 +851,12 @@ jobs:
         let step = |body: &str| file(&format!("on: push\njobs:\n  changes:\n    steps:\n{body}"));
         let good = "      - uses: dorny/paths-filter@v3\n        with:\n          filters: |\n            a:\n              - 'x/**'\n";
         assert!(step(good).is_ok());
+        let around = format!(
+            "    - name: What's new # it's a list\n      run: x\n{}",
+            good.replace("\n  ", "\n")
+                .replace("      - uses", "    - uses")
+        );
+        assert!(step(&around).is_ok(), "{around}");
         for bad in [
             "      - run: make\n".to_owned(),
             "      - uses: dorny/paths-filter@v3\n".to_owned(),
@@ -851,6 +869,8 @@ jobs:
             "      - uses: >-\n          dorny/paths-filter@v3\n".to_owned(),
             "      - {uses: dorny/paths-filter@v3}\n".to_owned(),
             good.replace("        with:", "        if: always()\n        with:"),
+            good.replace("        with:", "        \"i\\x66\": x\n        with:"),
+            good.replace("        with:", "        ? if\n        with:"),
             good.replace("        with:", "        <<: *shared\n        with:"),
             good.replace(
                 "          filters",

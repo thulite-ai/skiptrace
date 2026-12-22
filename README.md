@@ -200,6 +200,8 @@ The extractor is intentionally narrow and **fails closed with exit `2`** rather 
 - Any line inside a `paths:` or `paths-ignore:` list that is not a comment or an aligned, single-line `- ` item. YAML folds `- src/**` followed by an indented `docs/**` into the one pattern `src/** docs/**`, which covers neither directory
 - YAML anchors, aliases, tags, merge keys (`<<:`), or multi-document streams
 
+Only the triggers and the outline of each job are read. A mistake elsewhere in the file, for which GitHub would reject the whole workflow, is not always noticed.
+
 For dynamic or custom selectors, pass an executable via `--selector-cmd`.
 
 ### `dorny/paths-filter` (`--dorny-filters`)

@@ -35,13 +35,47 @@ impl WorkflowEvent {
 struct EventFilter {
     seen: bool,
     event_line: Option<usize>,
-    paths_line: Option<usize>,
     paths: Option<Vec<(usize, String)>>,
     paths_ignore_line: Option<usize>,
     paths_ignore: Option<Vec<(usize, String)>>,
 }
 
 impl EventFilter {
+    /// The list that `key` fills, if it is one of the two path filters.
+    fn list(&mut self, key: &str) -> Option<&mut Option<Vec<(usize, String)>>> {
+        match key {
+            "paths" => Some(&mut self.paths),
+            "paths-ignore" => Some(&mut self.paths_ignore),
+            _ => None,
+        }
+    }
+
+    /// Read the value of a path filter on the line of its key: a list, a single
+    /// pattern, or nothing yet. Says whether `key` is a path filter at all.
+    fn set(
+        &mut self,
+        key: &str,
+        val: &str,
+        line_no: usize,
+        pattern: fn(&str, usize) -> Result<String>,
+    ) -> Result<bool> {
+        let Some(list) = self.list(key) else {
+            return Ok(false);
+        };
+        if list.is_some() {
+            return Err(format!("duplicate '{key}' key at line {line_no}"));
+        }
+        *list = Some(match val {
+            "" => Vec::new(),
+            _ if val.starts_with('[') => parse_flow_list(val, line_no)?,
+            _ => vec![(line_no, pattern(val, line_no)?)],
+        });
+        if key == "paths-ignore" {
+            self.paths_ignore_line = Some(line_no);
+        }
+        Ok(true)
+    }
+
     fn compile(&self, dialect: GlobDialect) -> Result<Option<Vec<RuleEntry>>> {
         if self.paths.is_some() && self.paths_ignore.is_some() {
             return Err("workflow trigger cannot specify both 'paths' and 'paths-ignore'".into());
@@ -83,6 +117,37 @@ impl EventFilter {
             return Ok(Some(entries));
         }
         Ok(None)
+    }
+}
+
+/// The two triggers that can have a path filter.
+#[derive(Default)]
+struct Triggers {
+    push: EventFilter,
+    pull_request: EventFilter,
+}
+
+impl Triggers {
+    fn of(&mut self, event: WorkflowEvent) -> &mut EventFilter {
+        match event {
+            WorkflowEvent::Push => &mut self.push,
+            WorkflowEvent::PullRequest => &mut self.pull_request,
+        }
+    }
+
+    /// Note that the event called `name` triggers the workflow, and return its
+    /// filter if it can have one.
+    fn see(&mut self, name: &str, line_no: usize) -> Result<Option<WorkflowEvent>> {
+        let Ok(event) = WorkflowEvent::parse(name) else {
+            return Ok(None);
+        };
+        let filter = self.of(event);
+        if filter.seen {
+            return Err(format!("duplicate 'on.{name}' at line {line_no}"));
+        }
+        filter.seen = true;
+        filter.event_line = Some(line_no);
+        Ok(Some(event))
     }
 }
 
@@ -130,80 +195,122 @@ pub(crate) fn is_sequence_item(clean: &str) -> bool {
     clean == "-" || clean.starts_with("- ")
 }
 
-pub(crate) fn strip_yaml_comment(s: &str, line_no: usize) -> Result<&str> {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut prev_space = true;
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if b == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 2;
-                    continue;
+/// Refuse line breaks other than `\n` and `\r\n`. A YAML reader may end a line
+/// there, and what follows would be hidden from this one.
+pub(crate) fn refuse_other_line_breaks(text: &str) -> Result<()> {
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        let line = line.strip_suffix("\r\n").unwrap_or(line);
+        if line.contains(['\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+            return Err(format!(
+                "unsupported line break character at line {}",
+                i + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The characters that YAML trims from a line.
+const BLANK: [char; 2] = [' ', '\t'];
+
+/// A character with a meaning of its own on its line: one of `[]{},`, the `:`
+/// after a key, or the `#` of a comment. Inside a text none of them has one.
+struct Mark {
+    at: usize,
+    byte: u8,
+    /// How many `[` and `{` are open around it.
+    depth: usize,
+}
+
+/// The marks of a line that begins with a key, a value or a `- `, or `None` when
+/// a quote stays open. A quote opens only where a value may begin: the one in
+/// `don't` is a letter.
+fn marks(line: &str) -> Option<Vec<Mark>> {
+    let bytes = line.as_bytes();
+    let blank = |at: usize| matches!(bytes.get(at), None | Some(b' ' | b'\t'));
+    let flow = |at: usize| matches!(bytes.get(at), Some(b'[' | b']' | b'{' | b'}' | b','));
+    let mut marks: Vec<Mark> = Vec::new();
+    let mut open = Vec::new();
+    let mut may_begin = true;
+    // After a quoted text or a closing bracket a `:` needs no space.
+    let mut closed = false;
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let mut depth = open.len();
+        let mut mark = true;
+        match byte {
+            b' ' | b'\t' => mark = false,
+            b'#' if at == 0 || blank(at - 1) => (),
+            b'\'' | b'"' if may_begin => {
+                at = closing_quote(bytes, at)?;
+                (mark, may_begin, closed) = (false, false, true);
+            }
+            b'-' | b'?' if may_begin && blank(at + 1) => mark = false,
+            // An anchor or a tag: the value is still to come.
+            b'&' | b'!' if may_begin => {
+                while !blank(at + 1) && (depth == 0 || !flow(at + 1)) {
+                    at += 1;
                 }
-                in_single = false;
+                mark = false;
             }
-        } else if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
+            b'[' | b'{' if may_begin || depth > 0 => {
+                open.push(byte);
+                (may_begin, closed) = (true, false);
             }
-        } else {
-            match b {
-                b'\'' => in_single = true,
-                b'"' => in_double = true,
-                b'#' if prev_space => return Ok(s[..i].trim_end()),
-                _ => (),
+            b']' | b'}' if open.last() == Some(&if byte == b']' { b'[' } else { b'{' }) => {
+                open.pop();
+                depth -= 1;
+                (may_begin, closed) = (false, true);
+            }
+            b',' if depth > 0 => (may_begin, closed) = (true, false),
+            b':' if blank(at + 1) || (depth > 0 && (closed || flow(at + 1))) => {
+                (may_begin, closed) = (true, false);
+            }
+            _ => (mark, may_begin, closed) = (false, false, false),
+        }
+        if mark {
+            marks.push(Mark { at, byte, depth });
+            if byte == b'#' {
+                break;
             }
         }
-        prev_space = b == b' ' || b == b'\t';
-        i += 1;
+        at += 1;
     }
-    if in_single || in_double {
-        return Err(format!("unclosed quote in workflow at line {line_no}"));
+    Some(marks)
+}
+
+/// Where the quoted text that begins at `at` ends.
+fn closing_quote(bytes: &[u8], mut at: usize) -> Option<usize> {
+    let quote = bytes[at];
+    loop {
+        at += 1;
+        match *bytes.get(at)? {
+            b'\\' if quote == b'"' => at += 1,
+            b if b != quote => (),
+            b'\'' if bytes.get(at + 1) == Some(&b'\'') => at += 1,
+            _ => return Some(at),
+        }
     }
-    Ok(s.trim_end())
+}
+
+pub(crate) fn strip_yaml_comment(s: &str, line_no: usize) -> Result<&str> {
+    let marks = marks(s).ok_or_else(|| format!("unclosed quote in workflow at line {line_no}"))?;
+    let end = marks
+        .last()
+        .filter(|mark| mark.byte == b'#')
+        .map_or(s.len(), |mark| mark.at);
+    Ok(s[..end].trim_end_matches(BLANK))
 }
 
 pub(crate) fn split_key_value(s: &str) -> Option<(&str, &str)> {
-    let bytes = s.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-        } else if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
-            }
-        } else {
-            match b {
-                b'\'' => in_single = true,
-                b'"' => in_double = true,
-                b':' if i + 1 == bytes.len() || bytes[i + 1] == b' ' => {
-                    let key = s[..i].trim();
-                    let val = s[i + 1..].trim();
-                    return Some((key, val));
-                }
-                _ => (),
-            }
-        }
-    }
-    None
+    let colon = marks(s)?
+        .into_iter()
+        .find(|mark| mark.byte == b':' && mark.depth == 0)?
+        .at;
+    Some((
+        s[..colon].trim_matches(BLANK),
+        s[colon + 1..].trim_matches(BLANK),
+    ))
 }
 
 /// Refuse anchors, aliases, tags, merge keys and keys that are not plain or quoted
@@ -219,7 +326,10 @@ pub(crate) fn refuse_node_syntax(raw_key: &str, val: &str, line_no: usize) -> Re
             '&', '*', '!', '[', ']', '{', '}', '|', '>', '%', '@', '`', ',',
         ])
         || raw_key.starts_with("? ")
-        || (!val.starts_with(['\'', '"', '[', '{']) && (val.contains(": ") || val.ends_with(':')))
+        || (raw_key.starts_with(['\'', '"']) && unquote_key(raw_key) == raw_key)
+        || (raw_key.starts_with('"') && raw_key.contains('\\'))
+        || (!val.starts_with(['\'', '"', '[', '{'])
+            && (val.contains(": ") || val.contains(":\t") || val.ends_with(':')))
     {
         return Err(format!("unsupported YAML mapping at line {line_no}"));
     }
@@ -237,7 +347,7 @@ pub(crate) fn unquote_key(key: &str) -> &str {
 }
 
 pub(crate) fn parse_yaml_scalar(raw: &str, line_no: usize) -> Result<String> {
-    let s = raw.trim();
+    let s = raw.trim_matches(BLANK);
     if raw.trim_start_matches(' ').starts_with('\t') {
         return Err(format!("tab before a filter item at line {line_no}"));
     }
@@ -317,61 +427,65 @@ fn parse_flow_item(part: &str, line_no: usize) -> Result<String> {
     parse_yaml_scalar(part, line_no)
 }
 
-pub(crate) fn parse_flow_list(raw: &str, line_no: usize) -> Result<Vec<(usize, String)>> {
-    let inner = raw
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .ok_or_else(|| format!("malformed flow list at line {line_no}"))?;
-    let mut items = Vec::new();
-    let mut start = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let bytes = inner.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if b == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
+/// What stands between the commas of a `[...]` or `{...}` that takes up all of
+/// `raw`, each part with the place of the `:` after its key. A comma may follow
+/// the last part.
+fn flow_parts(raw: &str, opening: u8, line_no: usize) -> Result<Vec<(&str, Option<usize>)>> {
+    let malformed = || format!("malformed flow list at line {line_no}");
+    let marks =
+        marks(raw).ok_or_else(|| format!("unclosed quote in flow list at line {line_no}"))?;
+    let [first, inner @ .., last] = marks.as_slice() else {
+        return Err(malformed());
+    };
+    if (first.at, first.byte) != (0, opening)
+        || (last.at + 1, last.depth) != (raw.len(), 0)
+        || inner.iter().any(|mark| mark.depth == 0)
+    {
+        return Err(malformed());
+    }
+    let mut parts = Vec::new();
+    let mut colon = None;
+    let mut start = 1;
+    for mark in inner.iter().filter(|mark| mark.depth == 1) {
+        match mark.byte {
+            b':' => colon = colon.or(Some(mark.at - start)),
+            b',' => {
+                parts.push((&raw[start..mark.at], colon.take()));
+                start = mark.at + 1;
             }
-        } else if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
-            }
-        } else {
-            match b {
-                b'\'' => in_single = true,
-                b'"' => in_double = true,
-                b',' => {
-                    let part = inner[start..i].trim();
-                    if part.is_empty() {
-                        return Err(format!("empty flow list item at line {line_no}"));
-                    }
-                    items.push((line_no, parse_flow_item(part, line_no)?));
-                    start = i + 1;
-                }
-                _ => (),
-            }
+            _ => (),
         }
-        i += 1;
     }
-    if in_single || in_double {
-        return Err(format!("unclosed quote in flow list at line {line_no}"));
+    let tail = &raw[start..last.at];
+    if !is_blank(tail) {
+        parts.push((tail, colon));
     }
-    let tail = inner[start..].trim();
-    if !tail.is_empty() {
-        items.push((line_no, parse_flow_item(tail, line_no)?));
+    if parts.iter().any(|(part, _)| is_blank(part)) {
+        return Err(format!("empty flow list item at line {line_no}"));
     }
-    Ok(items)
+    Ok(parts)
+}
+
+pub(crate) fn parse_flow_list(raw: &str, line_no: usize) -> Result<Vec<(usize, String)>> {
+    flow_parts(raw, b'[', line_no)?
+        .into_iter()
+        .map(|(part, _)| Ok((line_no, parse_flow_item(part.trim_matches(BLANK), line_no)?)))
+        .collect()
+}
+
+/// The keys and values of a `{...}` that takes up all of `raw`.
+fn parse_flow_mapping(raw: &str, line_no: usize) -> Result<Vec<(&str, &str)>> {
+    flow_parts(raw, b'{', line_no)?
+        .into_iter()
+        .map(|(part, colon)| {
+            let colon =
+                colon.ok_or_else(|| format!("unsupported inline mapping at line {line_no}"))?;
+            let key = part[..colon].trim_matches(BLANK);
+            let val = part[colon + 1..].trim_matches(BLANK);
+            refuse_node_syntax(key, val, line_no)?;
+            Ok((unquote_key(key), val))
+        })
+        .collect()
 }
 
 pub(crate) fn is_block_scalar_header(val: &str) -> bool {
@@ -399,16 +513,10 @@ enum TopSection {
     Other,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OnListKind {
-    Paths,
-    PathsIgnore,
-}
-
 /// A block sequence under `paths:` or `paths-ignore:` that is still open.
 struct OpenList {
     event: WorkflowEvent,
-    kind: OnListKind,
+    key: String,
     key_indent: usize,
     /// Column of the first `- `. YAML reads any other column as a continuation
     /// of the previous item or as a different node.
@@ -419,6 +527,8 @@ struct OpenList {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LastKey {
     None,
+    /// An event other than the two with path filters, whose value is still to come.
+    OtherEvent,
     /// `paths: [...]` or `branches: [...]`, which nothing may continue on later lines.
     Inline,
     /// A non-path key with a block list (e.g. `branches:` followed by `- main`).
@@ -437,16 +547,20 @@ pub fn extract_github_workflow(
     event: Option<WorkflowEvent>,
     dialect: GlobDialect,
 ) -> Result<Rules> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    refuse_other_line_breaks(text)?;
+
     let mut section = TopSection::None;
     let mut seen_on = false;
     let mut seen_jobs = false;
     let mut saw_content = false;
 
-    let mut push = EventFilter::default();
-    let mut pull_request = EventFilter::default();
+    let mut triggers = Triggers::default();
 
     let mut on_inline = false;
     let mut on_event_indent: Option<usize> = None;
+    // Whether `on:` holds a list of event names.
+    let mut on_list = false;
     let mut active_event: Option<WorkflowEvent> = None;
     let mut event_inline = false;
     let mut event_key_indent: Option<usize> = None;
@@ -458,8 +572,8 @@ pub fn extract_github_workflow(
     let mut active_job: Option<String> = None;
     let mut job_prop_indent: Option<usize> = None;
 
-    // When skipping a YAML block scalar (`run: |`, etc.) outside `on:`, skip any
-    // line strictly more indented than `block_indent`.
+    // When skipping a YAML block scalar (`run: |`, etc.), skip any line strictly
+    // more indented than the key that began it.
     let mut skip_block_indent: Option<usize> = None;
 
     for (idx, raw_line) in text.lines().enumerate() {
@@ -467,21 +581,20 @@ pub fn extract_github_workflow(
         if is_blank(raw_line) {
             continue;
         }
-        let trimmed_raw = raw_line.trim();
-        let indent = leading_spaces(raw_line, line_no)?;
-        if let Some(block_indent) = skip_block_indent {
-            if indent > block_indent {
-                continue;
-            }
-            skip_block_indent = None;
+        let spaces = raw_line.len() - raw_line.trim_start_matches(' ').len();
+        if skip_block_indent.is_some_and(|block| spaces > block) {
+            continue;
         }
+        skip_block_indent = None;
+        let indent = leading_spaces(raw_line, line_no)?;
         if indent == 0 || section == TopSection::On {
             check_plain_line(raw_line, line_no)?;
         }
-        if raw_line[indent..].starts_with('#') {
+        let clean = strip_yaml_comment(&raw_line[indent..], line_no)?;
+        if clean.is_empty() {
             continue;
         }
-        if indent == 0 && trimmed_raw == "---" {
+        if indent == 0 && clean == "---" {
             if saw_content {
                 return Err(format!(
                     "multi-document YAML workflow unsupported at line {line_no}"
@@ -490,19 +603,16 @@ pub fn extract_github_workflow(
             saw_content = true;
             continue;
         }
-        if indent == 0 && trimmed_raw == "..." {
+        if indent == 0 && clean == "..." {
             return Err(format!(
                 "YAML document-end marker unsupported at line {line_no}"
             ));
         }
         saw_content = true;
+        let dash = is_sequence_item(clean);
 
-        let clean = strip_yaml_comment(&raw_line[indent..], line_no)?;
-        if clean.is_empty() {
-            continue;
-        }
-
-        if indent == 0 {
+        // The list of event names may stand at the column of `on:` itself.
+        if indent == 0 && !(dash && section == TopSection::On && !on_inline) {
             active_event = None;
             active_list = None;
             active_job = None;
@@ -523,35 +633,18 @@ pub fn extract_github_workflow(
                     seen_on = true;
                     section = TopSection::On;
                     on_inline = !val.is_empty();
-                    if on_inline {
-                        if val.contains("${{") {
-                            return Err(format!(
-                                "unsupported dynamic expression in workflow trigger at line {line_no}"
-                            ));
+                    if val.starts_with('{') || is_block_scalar_header(val) {
+                        return Err(format!(
+                            "unsupported inline trigger syntax at line {line_no}"
+                        ));
+                    }
+                    // e.g. `on: push` or `on: [push, pull_request]` carries no path filters.
+                    if val.starts_with('[') {
+                        for (_, name) in parse_flow_list(val, line_no)? {
+                            triggers.see(&name, line_no)?;
                         }
-                        if val.starts_with('{') || is_block_scalar_header(val) {
-                            return Err(format!(
-                                "unsupported inline trigger syntax at line {line_no}"
-                            ));
-                        }
-                        // e.g. `on: push` or `on: [push, pull_request]` carries no path filters.
-                        if val == "push" {
-                            push.seen = true;
-                            push.event_line = Some(line_no);
-                        } else if val == "pull_request" {
-                            pull_request.seen = true;
-                            pull_request.event_line = Some(line_no);
-                        } else if val.starts_with('[') {
-                            for (_, ev) in parse_flow_list(val, line_no)? {
-                                if ev == "push" {
-                                    push.seen = true;
-                                    push.event_line = Some(line_no);
-                                } else if ev == "pull_request" {
-                                    pull_request.seen = true;
-                                    pull_request.event_line = Some(line_no);
-                                }
-                            }
-                        }
+                    } else if on_inline {
+                        triggers.see(&parse_yaml_scalar(val, line_no)?, line_no)?;
                     }
                 }
                 "jobs" => {
@@ -598,54 +691,60 @@ pub fn extract_github_workflow(
                         "unexpected content after inline 'on:' value at line {line_no}"
                     ));
                 }
+                if on_event_indent.is_none() {
+                    on_list = dash;
+                }
                 let ev_indent = *on_event_indent.get_or_insert(indent);
-                if indent < ev_indent {
+                if indent < ev_indent || (on_list && (indent > ev_indent || !dash)) {
                     return Err(format!(
                         "inconsistent indentation under 'on:' at line {line_no}"
                     ));
                 }
+                if on_list {
+                    triggers.see(&parse_yaml_scalar(&clean[1..], line_no)?, line_no)?;
+                    continue;
+                }
                 if indent == ev_indent {
+                    // `schedule:` and the like may take a list at their own column.
+                    if dash && last_key == LastKey::OtherEvent {
+                        continue;
+                    }
                     active_list = None;
                     event_key_indent = None;
-                    last_key = LastKey::None;
-                    let Some((raw_key, val)) =
-                        split_key_value(clean).filter(|_| !is_sequence_item(clean))
-                    else {
+                    let Some((raw_key, val)) = split_key_value(clean).filter(|_| !dash) else {
                         return Err(format!(
                             "expected trigger event key under 'on:' at line {line_no}"
                         ));
                     };
                     let key = unquote_key(raw_key);
                     refuse_node_syntax(raw_key, val, line_no)?;
-                    if val.starts_with('{') || is_block_scalar_header(val) {
+                    if is_block_scalar_header(val) {
                         return Err(format!(
-                            "unsupported inline mapping or block scalar under 'on.{key}' at line {line_no}"
+                            "unsupported block scalar under 'on.{key}' at line {line_no}"
                         ));
                     }
                     event_inline = !val.is_empty();
-                    active_event = match key {
-                        "push" => Some(WorkflowEvent::Push),
-                        "pull_request" => Some(WorkflowEvent::PullRequest),
-                        _ => None,
+                    active_event = triggers.see(key, line_no)?;
+                    let settings = match val {
+                        _ if val.starts_with('{') => parse_flow_mapping(val, line_no)?,
+                        "" | "~" | "null" => Vec::new(),
+                        _ if active_event.is_none() => Vec::new(),
+                        _ => return Err(format!("unsupported 'on.{key}' value at line {line_no}")),
                     };
+                    last_key = LastKey::None;
                     if let Some(ev) = active_event {
-                        let target = match ev {
-                            WorkflowEvent::Push => &mut push,
-                            WorkflowEvent::PullRequest => &mut pull_request,
-                        };
-                        if target.seen {
-                            return Err(format!("duplicate 'on.{key}' at line {line_no}"));
+                        for (key, val) in settings {
+                            triggers.of(ev).set(key, val, line_no, parse_flow_item)?;
                         }
-                        target.seen = true;
-                        target.event_line = Some(line_no);
+                    } else if !event_inline {
+                        last_key = LastKey::OtherEvent;
                     }
                     continue;
                 }
 
                 // Inside an event under `on:`.
-                let is_item = is_sequence_item(clean);
                 if let Some(list) = active_list.as_mut() {
-                    if is_item {
+                    if dash {
                         let expected = *list.item_indent.get_or_insert(indent);
                         if indent != expected || indent < list.key_indent {
                             return Err(format!(
@@ -653,15 +752,9 @@ pub fn extract_github_workflow(
                             ));
                         }
                         let item = parse_yaml_scalar(&clean[1..], line_no)?;
-                        let target = match list.event {
-                            WorkflowEvent::Push => &mut push,
-                            WorkflowEvent::PullRequest => &mut pull_request,
-                        };
-                        let items = match list.kind {
-                            OnListKind::Paths => &mut target.paths,
-                            OnListKind::PathsIgnore => &mut target.paths_ignore,
-                        };
-                        items.get_or_insert_default().push((line_no, item));
+                        if let Some(items) = triggers.of(list.event).list(&list.key) {
+                            items.get_or_insert_default().push((line_no, item));
+                        }
                         continue;
                     }
                     if indent > list.key_indent {
@@ -673,6 +766,11 @@ pub fn extract_github_workflow(
                 }
 
                 let Some(ev) = active_event else {
+                    if let Some((_, val)) = split_key_value(clean)
+                        && is_block_scalar_header(val)
+                    {
+                        skip_block_indent = Some(indent);
+                    }
                     continue;
                 };
                 if event_inline {
@@ -686,11 +784,11 @@ pub fn extract_github_workflow(
                         "inconsistent indentation inside workflow trigger at line {line_no}"
                     ));
                 }
-                if indent > key_indent || is_item {
+                if indent > key_indent || dash {
                     // The value of a non-path trigger key (`branches:`, `tags:`, `types:`)
                     // must be a block sequence of `- ` items. Any other indented content
                     // (such as a misindented `paths:` key) fails closed.
-                    if last_key != LastKey::OtherBlock || !is_item {
+                    if last_key != LastKey::OtherBlock || !dash {
                         return Err(format!(
                             "unexpected content inside workflow trigger at line {line_no}"
                         ));
@@ -704,43 +802,19 @@ pub fn extract_github_workflow(
                 };
                 let key = unquote_key(raw_key);
                 refuse_node_syntax(raw_key, val, line_no)?;
-                let target = match ev {
-                    WorkflowEvent::Push => &mut push,
-                    WorkflowEvent::PullRequest => &mut pull_request,
+                let is_filter = triggers.of(ev).set(key, val, line_no, parse_yaml_scalar)?;
+                last_key = if is_filter || !val.is_empty() {
+                    LastKey::Inline
+                } else {
+                    LastKey::OtherBlock
                 };
-                let (kind, slot, slot_line) = match key {
-                    "paths" => (OnListKind::Paths, &mut target.paths, &mut target.paths_line),
-                    "paths-ignore" => (
-                        OnListKind::PathsIgnore,
-                        &mut target.paths_ignore,
-                        &mut target.paths_ignore_line,
-                    ),
-                    _ => {
-                        last_key = if val.is_empty() {
-                            LastKey::OtherBlock
-                        } else {
-                            LastKey::Inline
-                        };
-                        continue;
-                    }
-                };
-                if slot.is_some() {
-                    return Err(format!("duplicate '{key}' key at line {line_no}"));
-                }
-                *slot_line = Some(line_no);
-                last_key = LastKey::Inline;
-                if val.is_empty() {
-                    *slot = Some(Vec::new());
+                if is_filter && val.is_empty() {
                     active_list = Some(OpenList {
                         event: ev,
-                        kind,
+                        key: key.to_owned(),
                         key_indent: indent,
                         item_indent: None,
                     });
-                } else if val.starts_with('[') {
-                    *slot = Some(parse_flow_list(val, line_no)?);
-                } else {
-                    return Err(format!("unsupported '{key}' value at line {line_no}"));
                 }
             }
             TopSection::Jobs => {
@@ -780,9 +854,17 @@ pub fn extract_github_workflow(
                     ));
                 };
                 let prop_indent = *job_prop_indent.get_or_insert(indent);
-                if indent == prop_indent
-                    && let Some((raw_key, val)) = split_key_value(clean)
-                {
+                if indent < prop_indent {
+                    return Err(format!(
+                        "inconsistent indentation in job {job} at line {line_no}"
+                    ));
+                }
+                // The items of a list may stand at the column of its key, so a
+                // step can begin at the same column as `steps:`.
+                if indent == prop_indent && !dash && !clean.starts_with([']', '}']) {
+                    let Some((raw_key, val)) = split_key_value(clean) else {
+                        return Err(format!("expected a key in job {job} at line {line_no}"));
+                    };
                     let key = unquote_key(raw_key);
                     refuse_node_syntax(raw_key, val, line_no)?;
                     if key == "if" {
@@ -808,33 +890,37 @@ pub fn extract_github_workflow(
 
                 // Deeper job content (e.g. steps): reject dynamic path-filter actions
                 // and skip block scalars like `run: |`.
-                let item = clean.strip_prefix("- ").unwrap_or(clean).trim_start();
-                if let Some((raw_key, val)) = split_key_value(item) {
-                    let key = unquote_key(raw_key);
-                    if key == "uses" {
-                        if val.is_empty()
-                            || val.starts_with(['&', '*', '!'])
-                            || is_block_scalar_header(val)
-                        {
-                            return Err(format!(
-                                "unsupported 'uses' value in job {job} at line {line_no}"
-                            ));
-                        }
-                        // Action references are case-insensitive on GitHub.
-                        let normalized = val.trim_matches(['\'', '"']).to_ascii_lowercase();
-                        if DYNAMIC_FILTER_ACTIONS
-                            .iter()
-                            .any(|action| normalized.starts_with(action))
-                        {
-                            return Err(format!(
-                                "unsupported dynamic path-filter action {normalized:?} in job {job} at line {line_no} (use --dorny-filters for dorny/paths-filter, or --selector-cmd)"
-                            ));
-                        }
-                    }
-                    if is_block_scalar_header(val) {
-                        // Sibling keys of `- name: |` start at the key's own column.
-                        skip_block_indent = Some(indent + clean.len() - item.len());
-                    }
+                let item = if dash {
+                    clean[1..].trim_start_matches(BLANK)
+                } else {
+                    clean
+                };
+                let (key, val) =
+                    split_key_value(item).map_or(("", item), |(key, val)| (unquote_key(key), val));
+                if key == "uses"
+                    && (val.is_empty()
+                        || val.starts_with(['&', '*', '!'])
+                        || is_block_scalar_header(val))
+                {
+                    return Err(format!(
+                        "unsupported 'uses' value in job {job} at line {line_no}"
+                    ));
+                }
+                // The name of such an action is refused in any form, such as a step
+                // in braces. Action references are case-insensitive on GitHub.
+                let text = item.to_ascii_lowercase();
+                if !matches!(key, "run" | "name")
+                    && let Some(action) = DYNAMIC_FILTER_ACTIONS
+                        .iter()
+                        .find(|action| text.contains(*action))
+                {
+                    return Err(format!(
+                        "unsupported dynamic path-filter action {action:?} in job {job} at line {line_no} (use --dorny-filters for dorny/paths-filter, or --selector-cmd)"
+                    ));
+                }
+                if is_block_scalar_header(val) {
+                    // Sibling keys of `- name: |` start at the key's own column.
+                    skip_block_indent = Some(indent + clean.len() - item.len());
                 }
             }
         }
@@ -847,6 +933,7 @@ pub fn extract_github_workflow(
         return Err("workflow defines no jobs under 'jobs:'".into());
     }
 
+    let Triggers { push, pull_request } = triggers;
     let push_rules = push.compile(dialect)?;
     let pr_rules = pull_request.compile(dialect)?;
     let unfiltered = |line: Option<usize>| -> Result<Vec<RuleEntry>> {
@@ -1056,12 +1143,95 @@ jobs:
             "      - name: |\n          filter\n        uses: dorny/paths-filter@v3\n",
             "      - uses: >-\n          dorny/paths-filter@v3\n",
             "      - uses:\n          dorny/paths-filter@v3\n",
+            // Steps may begin at the column of `steps:`.
+            "    - uses: dorny/paths-filter@v3\n",
+            "    - name: |\n        filter\n      uses: dorny/paths-filter@v3\n",
+            "      - { uses: dorny/paths-filter@v3 }\n",
+            "      - {name: x, 'uses':  \"tj-actions/changed-files@v1\"}\n",
+            "      - uses:\tdorny/paths-filter@v3\n",
+            "      - \"us\\x65s\": dorny/paths-filter@v3\n",
+            "      - ? uses\n        : dorny/paths-filter@v3\n",
+            // A condition of the job by another spelling of `if`.
+            "      - run: x\n    \"i\\x66\": false\n",
+            "      - run: x\n    ? if\n",
         ] {
             let yaml =
                 format!("on:\n  push:\n    paths: ['src/**']\njobs:\n  build:\n    steps:\n{step}");
             assert!(
                 extract_github_workflow(&yaml, None, GlobDialect::Github).is_err(),
                 "{step}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quote_inside_a_text_is_a_letter() {
+        let yaml = "on:\n  push:\n    paths: ['src/**'] # what's built\njobs:\n  build:\n    name: Don't stop\n    steps:\n    - name: Check there's no difference # it's quick\n      run: echo \"a\n    -   name: 5\" disk\n      env: { A: b'c, D: 'e # f' }\n";
+        let rules = extract_github_workflow(yaml, None, GlobDialect::Github).unwrap();
+        assert!(rules.explain_job("build", "src/a.rs").0);
+        assert!(!rules.explain_job("build", "docs/a.md").0);
+        // A quoted text that goes on below is not followed.
+        for open in ["name: 'a", "name: \"a", "needs: ['a, b]", "name: \"a\\\""] {
+            let yaml = format!("on: push\njobs:\n  build:\n    {open}\n      b\n");
+            let error = extract_github_workflow(&yaml, None, GlobDialect::Github).unwrap_err();
+            assert!(error.contains("unclosed quote"), "{open}: {error}");
+        }
+    }
+
+    #[test]
+    fn triggers_are_read_in_every_plain_style() {
+        let read = |on: &str, event| {
+            let yaml = format!("{on}jobs:\n  build:\n    steps:\n    - run: make\n");
+            extract_github_workflow(&yaml, event, GlobDialect::Github)
+        };
+        for unfiltered in [
+            "on: 'push'\n",
+            "on:\n  - push\n  - pull_request\n",
+            "on:\n- push # why\n- \"release\"\n",
+            "on:\n  push: {}\n  pull_request: { branches: [main], types: [opened, edited], }\n",
+            "on:\n  push: ~\n  workflow_dispatch: {}\n",
+            "\u{feff}on: push\n",
+        ] {
+            let rules = read(unfiltered, None).unwrap_or_else(|e| panic!("{unfiltered:?}: {e}"));
+            assert!(rules.explain_job("build", "docs/a.md").0, "{unfiltered:?}");
+        }
+        for filtered in [
+            "on:\n  push: { paths: ['src/**', \"a,b\"], branches: [main] }\n",
+            "on:\n  push: {\"paths\":['src/**']}\n",
+            "on:\n  push: { paths: src/** }\n",
+            "on:\n  push:\n    paths: 'src/**'\n    branches: main\n",
+            // A list at the column of its own event, with more keys below.
+            "on:\n  schedule:\n  - cron: '0 1 * * *'\n    timezone: UTC\n  push:\n    paths: [src/**]\n",
+            "on:\n  workflow_dispatch:\n    inputs:\n      a:\n        description: |\n          paths: 'don't\n  push:\n    paths: [src/**]\n",
+        ] {
+            let rules = read(filtered, None).unwrap_or_else(|e| panic!("{filtered:?}: {e}"));
+            assert!(rules.explain_job("build", "src/a.rs").0, "{filtered:?}");
+            assert!(!rules.explain_job("build", "docs/a.md").0, "{filtered:?}");
+        }
+        for bad in [
+            "on:\n  - push\n  pull_request:\n",
+            "on:\n  - push\n    - pull_request\n",
+            "on:\n  - push:\n      paths: ['src/**']\n",
+            "on:\n- push\n  x\n",
+            "on:\n  push:\n  - x\n",
+            "on:\n  push: main\n",
+            "on:\n  push: [main]\n",
+            "on:\n  push: { branches: [main]\n  }\n",
+            "on:\n  push: { branches: [main} ]\n",
+            "on:\n  push: { paths: ['src/**'], paths: ['docs/**'] }\n",
+            "on:\n  push: { paths: src/[ab] }\n",
+            "on:\n  push: { paths }\n",
+            "on:\n  push: { <<: *shared }\n",
+            "on:\n  push: { \"path\\x73\": ['src/**'] }\n",
+            "on:\n  push:\n    \"path\\x73\": ['src/**']\n",
+            "on:\n  push:\n    paths: src/**\n      docs/**\n",
+            "on:\n  push: # x\r    paths: ['src/**']\n",
+            "on: push # x\u{2028}jobs: y\n",
+            "\u{feff}\u{feff}on: push\n",
+        ] {
+            assert!(
+                read(bad, Some(WorkflowEvent::Push)).is_err(),
+                "accepted {bad:?}"
             );
         }
     }
