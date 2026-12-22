@@ -6,6 +6,8 @@
 
 A report that cannot be written to standard output is an error with exit code 2, and requested receipts say `unknown`. On a full disk the command used to stop with a panic message. A reader that leaves early, such as `head`, does not change the exit code.
 
+A run that fails puts its `unknown` receipt in a new file or over an earlier report, and leaves any other file alone. A mistyped command line used to overwrite whatever file it named after `--evidence` or `--sarif`. A mistyped subcommand now retires an older report too, which used to stay there and say `pass`.
+
 A tracked file now counts as read when the command reads it under another name: after a rename of the file or of a directory above it, through a hard link, or through a symlink that is gone again. These runs used to report a complete trace without the file. The strace filter gains `rename`, `renameat`, `renameat2`, `link`, `linkat`, `symlink` and `symlinkat`.
 
 `skiptrace run` works with Node.js and CMake on current kernels. Their event loop opens an io_uring, which made every such trace incomplete. The command now gets `ENOSYS` for `io_uring_setup` and falls back to calls the trace shows.

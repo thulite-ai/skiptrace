@@ -1083,26 +1083,40 @@ fn run(mut it: impl Iterator<Item = String>) -> Result<u8> {
     plan.finish("audit", &repo, &runs, malformed, issue, inputs)
 }
 
-/// The value after `flag`, read from arguments that may not parse as a whole.
-fn requested_path(args: &[OsString], flag: &str) -> Option<String> {
-    let at = args.iter().position(|arg| arg == flag)?;
-    let value = args.get(at + 1)?.to_str()?;
-    (!value.is_empty() && !value.starts_with("--")).then(|| value.to_owned())
+/// True if a report of this kind can be written to `path` without losing anything else.
+fn replaceable(path: &str, kind: &str) -> bool {
+    fs::metadata(path).map_or(true, |meta| {
+        !meta.is_file()
+            || meta.len() == 0
+            || fs::read_to_string(path).is_ok_and(|old| old.contains(kind))
+    })
 }
 
 /// Replace requested receipts with an `unknown` verdict when no report exists,
-/// so that a result from an earlier run cannot stand in for this one.
+/// so that a result from an earlier run cannot stand in for this one. The
+/// arguments may not parse as a whole, so a word after `--evidence` can name
+/// any file. One that holds something else is left alone, such as the receipt
+/// of the traced command when `--` is missing.
 fn write_failure_receipts(command: &str, args: &[OsString], report: &Report) {
     let meta = EvidenceMeta {
         command: command.into(),
         ..EvidenceMeta::default()
     };
-    for (flag, text) in [
-        ("--evidence", to_thulite_evidence_v1(report, &meta)),
-        ("--sarif", to_sarif(report)),
-    ] {
-        if let Some(path) = requested_path(args, flag)
-            && let Err(e) = write_output(&path, &format!("{text}\n"))
+    let (evidence, sarif) = (to_thulite_evidence_v1(report, &meta), to_sarif(report));
+    for pair in args.windows(2) {
+        let (kind, text) = match pair[0].to_str() {
+            Some("--evidence") => (
+                r#""schema":"thulite-evidence-v1","tool":"skiptrace""#,
+                &evidence,
+            ),
+            Some("--sarif") => (r#""driver":{"name":"skiptrace""#, &sarif),
+            _ => continue,
+        };
+        if let Some(path) = pair[1].to_str()
+            && !path.is_empty()
+            && !path.starts_with("--")
+            && replaceable(path, kind)
+            && let Err(e) = write_output(path, &format!("{text}\n"))
         {
             print_err(&format!("skiptrace: {e}"));
         }
@@ -1111,12 +1125,10 @@ fn write_failure_receipts(command: &str, args: &[OsString], report: &Report) {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let command = match args.first().and_then(|mode| mode.to_str()) {
-        Some("--blind-spots") => "blind-spots",
-        Some(mode @ ("audit" | "run" | "blind-spots")) => mode,
-        _ => "",
-    }
-    .to_owned();
+    let command = match args.first().map(|mode| mode.to_string_lossy()) {
+        Some(mode) if mode == "--blind-spots" => "blind-spots".to_owned(),
+        mode => mode.unwrap_or_default().into_owned(),
+    };
     let own: Vec<OsString> = args.iter().take_while(|a| *a != "--").cloned().collect();
     let parsed = args
         .into_iter()
@@ -1130,9 +1142,7 @@ fn main() -> ExitCode {
         Err(e) => {
             let mut report = Report::default();
             report.errors.push(e);
-            if !command.is_empty() {
-                write_failure_receipts(&command, &own, &report);
-            }
+            write_failure_receipts(&command, &own, &report);
             let json =
                 matches!(command.as_str(), "audit" | "run") && own.iter().any(|a| a == "--json");
             if !json || print_out(&format!("{}\n", report.to_json())).is_err() {

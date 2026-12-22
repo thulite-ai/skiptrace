@@ -1988,6 +1988,53 @@ fn workflow_list_continuation_is_refused_and_replaces_old_evidence() {
     );
 }
 
+/// A report from an earlier run must not stand in for a run that checked nothing.
+#[test]
+fn a_refused_command_line_retires_older_reports_and_nothing_else() {
+    let f = Fixture::new();
+    f.write("runs", &row("package", r#""assets/index""#, "true"));
+    f.rules("assets/**");
+    let good = ["--observations", "runs", "--rules", "rules"];
+    let reports = ["--evidence", "ev.json", "--sarif", "out.sarif"];
+    let run = |mode: &str, options: &[&str]| f.cmd(mode).args(options).output().unwrap();
+    let stored = |name: &str| fs::read_to_string(f.0.join(name)).unwrap();
+    for (mode, refused) in [
+        ("audit", &["--no-such-flag"][..]),
+        ("audit", &["--min-paths", "many"]),
+        ("audit", &["--evidence", "other.json"]),
+        ("audot", &[]),
+        ("observe", &[]),
+        (
+            "run",
+            &["--job", "build", "--", "true", "--evidence", "server.json"],
+        ),
+    ] {
+        check(run("audit", &[&good[..], &reports].concat()), 0);
+        assert!(stored("ev.json").contains(r#""outcome":"pass""#));
+        assert!(stored("out.sarif").contains(r#""executionSuccessful":true"#));
+        let options = if mode == "run" { &[][..] } else { &good };
+        check(run(mode, &[options, &reports, refused].concat()), 2);
+        assert!(
+            stored("ev.json").contains(r#""outcome":"unknown""#),
+            "{mode}"
+        );
+        assert!(stored("out.sarif").contains(r#""executionSuccessful":false"#));
+    }
+    // Words after `--` belong to the traced command.
+    assert!(!f.0.join("server.json").exists());
+
+    // A mistyped line can name any file, and without `--` the one of the traced command.
+    let theirs = r#"{"schema":"thulite-evidence-v1","tool":"subreap","outcome":"pass"}"#;
+    f.write("theirs.json", theirs);
+    for flag in ["--evidence", "--sarif"] {
+        check(run("audit", &["--no-such-flag", flag, "rules"]), 2);
+        assert!(stored("rules").contains("assets/**"), "{flag}");
+        let missing = ["--job", "build", "subreap", flag, "theirs.json", "true"];
+        check(run("run", &missing), 2);
+        assert_eq!(stored("theirs.json"), theirs, "{flag}");
+    }
+}
+
 #[test]
 fn evidence_envelope_is_canonical_bound_and_deterministic() {
     let f = Fixture::new();
