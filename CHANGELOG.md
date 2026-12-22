@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 · 2026-12-22
 
 `skiptrace run` reads strace's output through a pipe. With a temporary file, a full disk dropped whole trace lines while strace carried on, and a run could report a complete trace that left reads out.
 

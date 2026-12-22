@@ -2,13 +2,13 @@
 
 The package job reads `assets/menu.font`, but its CI filter watches only `src/**`. Skiptrace compares files a job actually opened with the changes that would trigger it.
 
-[Download v0.2.1](https://github.com/thulite-ai/skiptrace/releases/tag/v0.2.1) · [crates.io](https://crates.io/crates/skiptrace) · Linux x86-64 and arm64
+[Download v0.3.0](https://github.com/thulite-ai/skiptrace/releases/tag/v0.3.0) · [crates.io](https://crates.io/crates/skiptrace) · Linux x86-64 and arm64
 
-**New in 0.2.1** · [Preview a proposed filter offline](#preview-a-proposed-filter-offline)
+**New in 0.3.0** · [A file that is read under another name counts](CHANGELOG.md)
 
 ## First run
 
-Run this in the [v0.2.1 source tree](https://github.com/thulite-ai/skiptrace/tree/v0.2.1) with Rust installed.
+Run this in the [v0.3.0 source tree](https://github.com/thulite-ai/skiptrace/tree/v0.3.0) with Rust installed.
 
 ```sh
 cargo run --release --locked --offline -- audit \
@@ -168,7 +168,7 @@ skiptrace audit --repo . --observations runs.jsonl \
 
 ## Preview a proposed filter offline
 
-In the 0.2.1 source tree, run the **First run** example above and open `quick-audit.html`. Choose **Add reads**, **Add probes** or **Both additions** when the corresponding suggestions are available. To compare your own proposed filter, pass `--base-rules current.yml --rules proposal.yml` on the same saved observations.
+In the 0.3.0 source tree, run the **First run** example above and open `quick-audit.html`. Choose **Add reads**, **Add probes** or **Both additions** when the corresponding suggestions are available. To compare your own proposed filter, pass `--base-rules current.yml --rules proposal.yml` on the same saved observations.
 
 The script-free report counts distinct job/path pairs and replays the built-in matcher. Repeated observations can make the original totals larger. Missing-file probes affect the projection only under `--fail-on-ghosts`. Incomplete observations and policy gaps suppress the preview. No rule file changes. The command exits with the actual audit result.
 
@@ -293,7 +293,7 @@ Use the repository's composite action to run `skiptrace` in CI. It automatically
 
 ```yaml
 - name: Audit CI path filters
-  uses: thulite-ai/skiptrace@v0.2.1
+  uses: thulite-ai/skiptrace@v0.3.0
   with:
     repo: .
     job: check
