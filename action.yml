@@ -173,6 +173,16 @@ runs:
         }
 
         resolve_skiptrace() {
+          local arch target tag repo url tmpdir archive ver installed
+          # GitHub can leave GITHUB_ACTION_REF empty here, or give that of an action around this one.
+          # The folder of this action ends in OWNER/REPO/REF.
+          repo="${GITHUB_ACTION_REPOSITORY:-thulite-ai/skiptrace}"
+          tag="${GITHUB_ACTION_REF:-}"
+          if [[ "${GITHUB_ACTION_PATH:-}" =~ /_actions/([^/]+/[^/]+)/(.+)$ ]]; then
+            repo="${BASH_REMATCH[1]}"
+            tag="${BASH_REMATCH[2]%/}"
+          fi
+
           if [ -n "$INPUT_BIN" ]; then
             if [ -x "$INPUT_BIN" ] || command -v "$INPUT_BIN" >/dev/null 2>&1; then
               printf '%s\n' "$INPUT_BIN"
@@ -184,16 +194,14 @@ runs:
             fi
           elif command -v skiptrace >/dev/null 2>&1; then
             # A tag names one version. Another one can give another verdict.
-            local installed
             installed="$(skiptrace --version || true)"
-            if [[ ! "${GITHUB_ACTION_REF:-}" =~ ^v[0-9] ]] || [ "$installed" = "skiptrace ${GITHUB_ACTION_REF#v}" ]; then
+            if [[ ! "$tag" =~ ^v[0-9] ]] || [ "$installed" = "skiptrace ${tag#v}" ]; then
               command -v skiptrace
               return 0
             fi
-            echo "skiptrace action: ${installed:-the skiptrace} on PATH is not ${GITHUB_ACTION_REF}, so the release is used" >&2
+            echo "skiptrace action: ${installed:-the skiptrace} on PATH is not ${tag}, so the release is used" >&2
           fi
 
-          local arch target tag repo url tmpdir archive ver
           arch="$(uname -m)"
           case "$arch" in
             x86_64|amd64) target="x86_64-unknown-linux-gnu" ;;
@@ -201,12 +209,10 @@ runs:
             *) target="" ;;
           esac
 
-          tag="${GITHUB_ACTION_REF:-}"
           if [[ ! "$tag" =~ ^v[0-9] ]] && [ -n "${GITHUB_ACTION_PATH:-}" ] && [ -f "${GITHUB_ACTION_PATH}/Cargo.toml" ]; then
             ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "${GITHUB_ACTION_PATH}/Cargo.toml" | head -n 1)"
             [ -n "$ver" ] && tag="v${ver}"
           fi
-          repo="${GITHUB_ACTION_REPOSITORY:-thulite-ai/skiptrace}"
 
           if [ "$(uname -s)" = "Linux" ] && [ -n "$target" ] && [ -n "$tag" ]; then
             archive="skiptrace-${tag}-${target}.tar.gz"

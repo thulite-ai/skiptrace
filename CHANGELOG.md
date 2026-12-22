@@ -38,6 +38,8 @@ A `dorny/paths-filter` pattern with both a range and a comma in braces, such as 
 
 The GitHub Action uses a `skiptrace` on `PATH` only when it has the version of the action's tag. An older one used to run in its place and could pass what the tagged version fails.
 
+The GitHub Action downloads the release of its tag also where GitHub does not tell it the tag, which can happen in an action made of steps. It used to build skiptrace from source there, which takes longer.
+
 The HTML reports print paths and commands as typed, without joining characters such as `->`, and their transitions stop when the reader asks for reduced motion. The header and panels are solid, so nothing behind them is blurred.
 
 The claims in an evidence bundle count in plain words, such as `job filters miss 1 observed tracked input`.

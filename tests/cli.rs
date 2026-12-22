@@ -3102,19 +3102,25 @@ fn the_action_runs_the_version_its_tag_names() {
     f.script("bin/skiptrace", "#!/bin/sh\necho skiptrace 1.2.3\n");
     f.script("bin/curl", "#!/bin/sh\necho \"$2\" >> asked\nexit 1\n");
     f.script("bin/cargo", "#!/bin/sh\n");
-    f.write("Cargo.toml", "version = \"1.2.4\"\n");
     let bin = f.0.join("bin");
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let installed = bin.join("skiptrace").display().to_string();
     let built = format!("{}/skiptrace-target/release/skiptrace", f.0.display());
-    for (tag, wanted, used) in [
-        ("v1.2.3", "", &installed),
-        ("v1.2.4", "", &built),
-        ("v1", "", &built),
-        ("main", "", &installed),
-        ("", "", &installed),
-        ("v1.2.4", installed.as_str(), &installed),
+    // GitHub can leave the ref empty, or give that of another action. The folder has the real one.
+    let folder = |tag: &str| f.0.join("_actions/thulite-ai/skiptrace").join(tag);
+    for (folder, tag, wanted, used) in [
+        (f.0.clone(), "v1.2.3", "", &installed),
+        (f.0.clone(), "v1.2.4", "", &built),
+        (f.0.clone(), "v1", "", &built),
+        (f.0.clone(), "main", "", &installed),
+        (f.0.clone(), "", "", &installed),
+        (f.0.clone(), "v1.2.4", installed.as_str(), &installed),
+        (folder("v1.2.4"), "", "", &built),
+        (folder("v1.2.4"), "v1.2.3", "", &built),
+        (folder("v1.2.3"), "v1.2.4", "", &installed),
     ] {
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("Cargo.toml"), "version = \"1.2.4\"\n").unwrap();
         let _ = fs::remove_file(f.0.join("asked"));
         let out = Command::new("bash")
             .args(["-c", &script])
@@ -3122,17 +3128,18 @@ fn the_action_runs_the_version_its_tag_names() {
             .env("PATH", &path)
             .env("INPUT_BIN", wanted)
             .env("RUNNER_TEMP", &f.0)
-            .env("GITHUB_ACTION_PATH", &f.0)
+            .env("GITHUB_ACTION_PATH", &folder)
             .env("GITHUB_ACTION_REF", tag)
             .env_remove("GITHUB_ACTION_REPOSITORY")
             .output()
             .unwrap();
-        assert_eq!(check(out, 0).trim(), used, "{tag} {wanted}");
+        let place = folder.display();
+        assert_eq!(check(out, 0).trim(), used, "{place} {tag} {wanted}");
         let asked = fs::read_to_string(f.0.join("asked")).unwrap_or_default();
         assert_eq!(
-            asked.contains(&format!("/download/{tag}/")),
+            asked.contains(if tag == "v1" { "/v1/" } else { "/v1.2.4/" }),
             used == &built,
-            "{asked}"
+            "{place} {tag}: {asked}"
         );
     }
 }
