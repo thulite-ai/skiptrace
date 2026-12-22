@@ -1,5 +1,8 @@
 //! Import one PID-prefixed Linux strace stream, starting at exec in the supplied cwd.
-use crate::{Repository, Result};
+use crate::{
+    Repository, Result,
+    paths::{Names, rebase},
+};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -89,6 +92,14 @@ impl CwdState {
         }
         self.path = new_path;
         Ok(())
+    }
+
+    /// The directory itself was renamed. It is still the same directory.
+    fn renamed(&mut self, new_path: PathBuf, end: usize) {
+        let old = std::mem::replace(&mut self.path, new_path);
+        if self.shared {
+            self.prior_paths.push((end, old));
+        }
     }
 
     fn check_observed(&self, observed: &Path, begin: usize) -> Result<()> {
@@ -231,9 +242,18 @@ fn event_pid(line: &str) -> Result<(u32, &str)> {
     Ok((pid, body.trim_start()))
 }
 
+/// Calls that give a file another name.
+fn gives_name(call: &str) -> bool {
+    matches!(
+        call,
+        "rename" | "renameat" | "renameat2" | "link" | "linkat" | "symlink" | "symlinkat"
+    )
+}
+
 // Install a spawned child at syscall entry: it can log events before the parent's
-// clone return. Other resumed calls are placed at return while preserving their
-// original `[begin, end]` span for shared-state overlap checks.
+// clone return. A new name is placed at entry too, because another process can use
+// it before the call that gave it returns. Other resumed calls are placed at return
+// while preserving their original `[begin, end]` span for shared-state overlap checks.
 fn events(input: &str) -> Result<(Vec<Event>, Option<String>)> {
     let mut out = Vec::new();
     let mut pending: BTreeMap<u32, (usize, &str)> = BTreeMap::new();
@@ -262,7 +282,8 @@ fn events(input: &str) -> Result<(Vec<Event>, Option<String>)> {
                 return Err("resumed syscall name mismatch".into());
             }
             let joined = format!("{start}{tail}");
-            let order = if matches!(name, "clone" | "clone3" | "fork" | "vfork") {
+            let order = if matches!(name, "clone" | "clone3" | "fork" | "vfork") || gives_name(name)
+            {
                 begin
             } else {
                 n
@@ -275,13 +296,23 @@ fn events(input: &str) -> Result<(Vec<Event>, Option<String>)> {
                 body: joined,
             });
         } else {
-            if let Some(&(_, start)) = pending.get(&pid) {
+            if let Some(&(begin, start)) = pending.get(&pid) {
                 let pending_name = start.split_once('(').map(|p| p.0).unwrap_or("");
                 if body.starts_with("--- SIG") {
                     // Signals can be delivered before a syscall resumes.
                 } else if body.starts_with("+++ killed by ") && body.ends_with(" +++") {
                     // A process killed by a fatal signal never prints `<... resumed>`.
                     pending.remove(&pid);
+                    if gives_name(pending_name) {
+                        // The name outlives the process that gave it.
+                        out.push(Event {
+                            order: begin,
+                            begin,
+                            end: n,
+                            pid,
+                            body: format!("{start}) = ?"),
+                        });
+                    }
                 } else if body.starts_with("+++ exited with ")
                     && body.ends_with(" +++")
                     && matches!(
@@ -705,11 +736,138 @@ struct Import<'a> {
     processes: BTreeMap<u32, Process>,
     seen: &'a mut BTreeSet<String>,
     ghosts: &'a mut BTreeSet<String>,
+    names: Names,
     saw_checkout: bool,
 }
 
+/// The path a call names: `raw`, below the directory `fd` when it is relative.
+fn named_path(
+    repo: &Repository,
+    proc: &Process,
+    saw_checkout: &mut bool,
+    fd: &str,
+    raw: &str,
+    begin: usize,
+    end: usize,
+) -> Result<PathBuf> {
+    let name = PathBuf::from(pathname(raw)?);
+    if name.is_absolute() {
+        *saw_checkout |= name.starts_with(repo.root());
+        return Ok(name);
+    }
+    let base = proc.base(fd, begin, end)?;
+    // The supplied starting cwd alone cannot identify the capture.
+    if fd.contains('<') {
+        *saw_checkout |= base.starts_with(repo.root());
+    }
+    Ok(base.join(name))
+}
+
 impl Import<'_> {
-    fn record_ghost(&mut self, pid: u32, name: &str, args: &[&str]) {
+    /// Follow one rename or link. `returned` is false when the process died in
+    /// the call: the kernel may have finished it, so both names stay in use.
+    fn give_name(
+        &mut self,
+        pid: u32,
+        (begin, end): (usize, usize),
+        returned: bool,
+        call: &str,
+        args: &[&str],
+    ) -> Result<()> {
+        let proc = self
+            .processes
+            .get(&pid)
+            .ok_or("PID has no matching spawn")?;
+        let arg = |i: usize| {
+            args.get(i)
+                .copied()
+                .ok_or_else(|| format!("missing {call} argument"))
+        };
+        let mut path = |fd: &str, raw: &str| {
+            named_path(self.repo, proc, &mut self.saw_checkout, fd, raw, begin, end)
+        };
+        let at = "AT_FDCWD";
+        // Where a new name lands is a write, so it never counts as a lookup.
+        let mut unread = BTreeSet::new();
+        if call.starts_with("symlink") {
+            let target = PathBuf::from(pathname(arg(0)?)?);
+            let name = if call == "symlink" {
+                path(at, arg(1)?)?
+            } else {
+                path(arg(1)?, arg(2)?)?
+            };
+            let name = self
+                .repo
+                .resolve_during(&name, false, &mut unread, &self.names, begin)?;
+            self.names.link(name, target, end);
+            return Ok(());
+        }
+        let (old, new, flags) = if matches!(call, "rename" | "link") {
+            (path(at, arg(0)?)?, path(at, arg(1)?)?, "")
+        } else if arg(1)? == "\"\"" {
+            // `linkat` on a descriptor: opening it was the lookup.
+            return Ok(());
+        } else {
+            let flags = args.get(4).copied().unwrap_or("");
+            (path(arg(0)?, arg(1)?)?, path(arg(2)?, arg(3)?)?, flags)
+        };
+        let linked = call.starts_with("link");
+        if linked && is_proc_fd_path(&old) {
+            return Ok(());
+        }
+        // The old name is looked up like any `stat`. For a file, that covers
+        // every later read through its other name.
+        let follow = linked && flags.contains("AT_SYMLINK_FOLLOW");
+        let old = self
+            .repo
+            .resolve_during(&old, follow, self.seen, &self.names, begin)?;
+        if linked {
+            return Ok(());
+        }
+        let exchange = flags.contains("RENAME_EXCHANGE");
+        let looked_up = if exchange {
+            &mut *self.seen
+        } else {
+            &mut unread
+        };
+        let new = self
+            .repo
+            .resolve_during(&new, false, looked_up, &self.names, begin)?;
+        if old == new {
+            return Ok(());
+        }
+        let mut pairs = vec![(old.clone(), new.clone())];
+        if exchange {
+            pairs.push((new, old));
+        }
+        self.rename(&pairs, if returned { end } else { usize::MAX });
+        Ok(())
+    }
+
+    /// Rename `pairs` at once. Directories that processes work in or hold open
+    /// keep their identity, so their tracked names change too.
+    fn rename(&mut self, pairs: &[(PathBuf, PathBuf)], end: usize) {
+        self.names.rename(self.repo, pairs, end);
+        let carried = |path: &Path| pairs.iter().find_map(|(from, to)| rebase(path, from, to));
+        let mut done = BTreeSet::new();
+        for process in self.processes.values() {
+            if done.insert(Rc::as_ptr(&process.cwd).cast::<()>()) {
+                let mut cwd = process.cwd.borrow_mut();
+                if let Some(path) = carried(&cwd.path) {
+                    cwd.renamed(path, end);
+                }
+            }
+            if done.insert(Rc::as_ptr(&process.fds).cast::<()>()) {
+                for entry in process.fds.borrow_mut().entries.values_mut() {
+                    if let Some(path) = carried(&entry.path) {
+                        entry.path = path;
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_ghost(&mut self, pid: u32, line: usize, name: &str, args: &[&str]) {
         let Some(proc) = self.processes.get(&pid) else {
             return;
         };
@@ -769,7 +927,7 @@ impl Import<'_> {
             };
             base.join(rel_or_abs)
         };
-        if let Some(ghost) = self.repo.resolve_ghost(&full) {
+        if let Some(ghost) = self.repo.resolve_ghost_during(&full, &self.names, line) {
             self.ghosts.insert(ghost);
         }
     }
@@ -826,7 +984,7 @@ impl Import<'_> {
         }
         if failed_result(ret)? {
             if self.options.capture_ghosts && is_enoent(ret) {
-                self.record_ghost(pid, name, &args);
+                self.record_ghost(pid, begin, name, &args);
             }
             return Ok(());
         }
@@ -838,11 +996,15 @@ impl Import<'_> {
             if matches!(name, "exit" | "exit_group") {
                 return Ok(());
             }
-            if pid != self.root_pid {
-                proc.dying = true;
+            if pid == self.root_pid {
+                return Err(format!("interrupted syscall {name} without return value"));
+            }
+            proc.dying = true;
+            if !gives_name(name) {
                 return Ok(());
             }
-            return Err(format!("interrupted syscall {name} without return value"));
+            // The kernel may have given the new name before the process died.
+            return self.give_name(pid, (begin, end), false, name, &args);
         }
         // A returned descriptor can carry a -y path, or fcntl can print
         // decoded flags in parentheses after the numeric result.
@@ -865,18 +1027,8 @@ impl Import<'_> {
                 .ok_or_else(|| format!("missing {name} argument"))
         };
         let at = "AT_FDCWD";
-        let mut input_path = |fd: &str, raw: &str| -> Result<PathBuf> {
-            let name = PathBuf::from(pathname(raw)?);
-            if name.is_absolute() {
-                self.saw_checkout |= name.starts_with(self.repo.root());
-                return Ok(name);
-            }
-            let base = proc.base(fd, begin, end)?;
-            // The supplied starting cwd alone cannot identify the capture.
-            if fd.contains('<') {
-                self.saw_checkout |= base.starts_with(self.repo.root());
-            }
-            Ok(base.join(name))
+        let mut input_path = |fd: &str, raw: &str| {
+            named_path(self.repo, proc, &mut self.saw_checkout, fd, raw, begin, end)
         };
         match name {
             "fork" | "vfork" | "clone" | "clone3" => {
@@ -936,7 +1088,8 @@ impl Import<'_> {
                             self.saw_checkout |= raw.starts_with(self.repo.root());
                             raw
                         } else {
-                            proc.cwd.borrow().read_for_chdir(begin)?.join(raw)
+                            let cwd = proc.cwd.borrow().read_for_chdir(begin)?;
+                            cwd.join(raw)
                         };
                         (full, None)
                     } else {
@@ -945,7 +1098,7 @@ impl Import<'_> {
                     };
                     let resolved = self
                         .repo
-                        .resolve(&p, true, self.seen)
+                        .resolve_during(&p, true, self.seen, &self.names, begin)
                         .map_err(|e| format_resolve_error(&e, &p, ann))?;
                     proc.cwd.borrow_mut().mutate(resolved, begin, end)?;
                     Ok(())
@@ -1004,10 +1157,11 @@ impl Import<'_> {
                             annotation,
                         ));
                     }
+                    let follow = !flags.contains("O_NOFOLLOW");
                     let physical =
                         match self
                             .repo
-                            .resolve(&path, !flags.contains("O_NOFOLLOW"), self.seen)
+                            .resolve_during(&path, follow, self.seen, &self.names, begin)
                         {
                             Ok(p) => p,
                             Err(e) => {
@@ -1075,10 +1229,12 @@ impl Import<'_> {
                 }
                 let res = self
                     .repo
-                    .resolve(
+                    .resolve_during(
                         &path,
                         !matches!(name, "lstat" | "lstat64" | "readlink"),
                         self.seen,
+                        &self.names,
+                        begin,
                     )
                     .map_err(|e| format_resolve_error(&e, &path, None));
                 if name == "execve" {
@@ -1115,10 +1271,12 @@ impl Import<'_> {
                 };
                 let res = self
                     .repo
-                    .resolve(
+                    .resolve_during(
                         &path,
                         name != "readlinkat" && !flags.contains("AT_SYMLINK_NOFOLLOW"),
                         self.seen,
+                        &self.names,
+                        begin,
                     )
                     .map_err(|e| format_resolve_error(&e, &path, fd_annotation(fd)));
                 if name == "execveat" {
@@ -1210,6 +1368,9 @@ impl Import<'_> {
                 self.saw_checkout |= observed.starts_with(self.repo.root());
             }
             "wait4" | "waitid" => (),
+            _ if gives_name(name) => {
+                return self.give_name(pid, (begin, end), true, name, &args);
+            }
             "io_uring_setup" | "io_uring_enter" | "io_uring_register" => {
                 return Err(format!(
                     "{name} succeeded: file access through io_uring is invisible to this capture"
@@ -1278,6 +1439,7 @@ pub fn import_with_options(
             processes: BTreeMap::from([(root_pid, root)]),
             seen: &mut paths,
             ghosts: &mut ghost_paths,
+            names: Names::default(),
             saw_checkout: false,
         };
         for event in events {
@@ -1329,6 +1491,7 @@ mod tests {
             root_exit_code: &mut root_exit_code,
             seen: &mut paths,
             ghosts: &mut ghosts,
+            names: Names::default(),
             processes: BTreeMap::from([(7, parent)]),
             saw_checkout: false,
         };
@@ -1626,6 +1789,230 @@ mod tests {
             assert!(run(calls).error.is_some(), "{calls}");
         }
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Run `lines` in a checkout that holds, after the run, `assets/{f,g}`,
+    /// `other/f`, the tracked symlink `assets/link` to `../other/f`, and an
+    /// untracked symlink `cur` to `other`. `lost/f` is tracked but gone.
+    fn names_during_run(tag: &str, lines: &str) -> Capture {
+        let tmp =
+            std::env::temp_dir().join(format!("skiptrace-names-{tag}-{}", std::process::id()));
+        for dir in ["assets", "other"] {
+            std::fs::create_dir_all(tmp.join(dir)).unwrap();
+        }
+        for file in ["assets/f", "assets/g", "other/f"] {
+            std::fs::write(tmp.join(file), "x").unwrap();
+        }
+        std::os::unix::fs::symlink("../other/f", tmp.join("assets/link")).unwrap();
+        std::os::unix::fs::symlink("other", tmp.join("cur")).unwrap();
+        let tracked = ["assets/f", "assets/g", "assets/link", "other/f", "lost/f"];
+        let repo = Repository::new(&tmp, tracked.map(str::to_owned)).unwrap();
+        let root = repo.root().display().to_string();
+        let stream = format!(
+            "7 execve(\"/bin/sh\", [\"sh\"], 0x0) = 0\n{}\n7 +++ exited with 0 +++\n",
+            lines
+                .lines()
+                .map(str::trim_start)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let options = ImportOptions {
+            capture_ghosts: true,
+            ..ImportOptions::default()
+        };
+        let stream = stream
+            .replace("STAT", "{st_mode=S_IFREG|0644, st_size=1, ...}")
+            .replace("HERE", "AT_FDCWD<ROOT>")
+            .replace("ROOT", &root);
+        let cap = import_with_options(&repo, Path::new("."), &stream, &options);
+        std::fs::remove_dir_all(&tmp).unwrap();
+        cap
+    }
+
+    #[test]
+    fn a_read_under_a_name_the_run_gave_is_a_read_of_the_tracked_file() {
+        for (tag, lines, seen) in [
+            (
+                "directory moved and moved back",
+                "7 renameat2(HERE, \"assets\", HERE, \"a2\", RENAME_NOREPLACE) = 0
+                 7 newfstatat(HERE, \"a2/f\", STAT, 0) = 0
+                 7 openat(HERE, \"a2/g\", O_RDONLY) = 3<ROOT/a2/g>
+                 7 renameat2(HERE, \"a2\", HERE, \"assets\", RENAME_NOREPLACE) = 0",
+                "assets/f assets/g",
+            ),
+            (
+                "calls without a directory descriptor",
+                "7 rename(\"assets\", \"a2\") = 0
+                 7 chdir(\"a2\") = 0
+                 7 open(\"f\", O_RDONLY) = 3
+                 7 chdir(\"..\") = 0
+                 7 access(\"a2/g\", R_OK) = 0
+                 7 rename(\"a2\", \"assets\") = 0",
+                "assets/f assets/g",
+            ),
+            (
+                "moved twice, then out of the checkout",
+                "7 rename(\"assets\", \"a2\") = 0
+                 7 rename(\"a2\", \"/elsewhere/a3\") = 0
+                 7 newfstatat(HERE, \"/elsewhere/a3/f\", STAT, 0) = 0
+                 7 rename(\"/elsewhere/a3\", \"assets\") = 0",
+                "assets/f",
+            ),
+            (
+                "a symlink inside is read where it was then",
+                "7 rename(\"assets\", \"other/a2\") = 0
+                 7 readlinkat(HERE, \"other/a2/link\", \"../other/f\", 99) = 10
+                 7 rename(\"other/a2\", \"assets\") = 0",
+                "assets/link",
+            ),
+            (
+                "a symlink inside is followed from the new place",
+                "7 rename(\"assets\", \"a2\") = 0
+                 7 openat(HERE, \"a2/link\", O_RDONLY) = 3<ROOT/other/f>
+                 7 rename(\"a2\", \"assets\") = 0",
+                "assets/link other/f",
+            ),
+            (
+                "one file",
+                "7 renameat(HERE, \"assets/f\", HERE, \"t\") = 0
+                 7 openat(HERE, \"t\", O_RDONLY) = 3<ROOT/t>
+                 7 renameat(HERE, \"t\", HERE, \"assets/f\") = 0",
+                "assets/f",
+            ),
+            (
+                "exchange",
+                "7 renameat2(HERE, \"assets\", HERE, \"other\", RENAME_EXCHANGE) = 0
+                 7 newfstatat(HERE, \"other/g\", STAT, 0) = 0
+                 7 newfstatat(HERE, \"assets/f\", STAT, 0) = 0
+                 7 renameat2(HERE, \"assets\", HERE, \"other\", RENAME_EXCHANGE) = 0",
+                "assets/g other/f",
+            ),
+            (
+                "hard links",
+                "7 linkat(HERE, \"assets/f\", HERE, \"t\", 0) = 0
+                 7 link(\"assets/g\", \"t2\") = 0
+                 7 openat(HERE, \"t\", O_RDONLY) = 3<ROOT/t>",
+                "assets/f assets/g",
+            ),
+            (
+                "temporary symlinks",
+                "7 symlinkat(\"assets\", HERE, \"t\") = 0
+                 7 newfstatat(HERE, \"t/f\", STAT, 0) = 0
+                 7 symlink(\"t/g\", \"t2\") = 0
+                 7 openat(HERE, \"t2\", O_RDONLY) = 3<ROOT/assets/g>",
+                "assets/f assets/g",
+            ),
+            (
+                "a symlink that pointed elsewhere at first",
+                "7 symlink(\"assets\", \"cur\") = 0
+                 7 newfstatat(HERE, \"cur/g\", STAT, 0) = 0
+                 7 symlink(\"other\", \"cur.new\") = 0
+                 7 rename(\"cur.new\", \"cur\") = 0
+                 7 newfstatat(HERE, \"cur/f\", STAT, 0) = 0",
+                "assets/g other/f",
+            ),
+            (
+                "another process, inside the moved directory",
+                "7 fork() = 8
+                 8 chdir(\"assets\") = 0
+                 7 rename(\"assets\", \"a2\") = 0
+                 8 openat(AT_FDCWD<ROOT/a2>, \"f\", O_RDONLY) = 4<ROOT/a2/f>
+                 8 open(\"g\", O_RDONLY) = 5
+                 7 rename(\"a2\", \"assets\") = 0
+                 8 openat(AT_FDCWD<ROOT/assets>, \"../other/f\", O_RDONLY) = 6<ROOT/other/f>
+                 8 +++ exited with 0 +++",
+                "assets/f assets/g other/f",
+            ),
+            (
+                "lookups while the renames were still running",
+                "7 fork() = 8
+                 7 rename(\"assets\", \"a2\" <unfinished ...>
+                 8 newfstatat(HERE, \"a2/f\", STAT, 0) = 0
+                 7 <... rename resumed>) = 0
+                 7 rename(\"a2\", \"assets\" <unfinished ...>
+                 8 newfstatat(HERE, \"a2/g\", STAT, 0) = 0
+                 7 <... rename resumed>) = 0
+                 8 +++ exited with 0 +++",
+                "assets/f assets/g",
+            ),
+            (
+                "a scratch working directory that is gone",
+                "7 chdir(\"scratch\") = 0
+                 7 stat(\"../assets/f\", STAT) = 0
+                 7 access(\"out.o\", R_OK) = 0
+                 7 chdir(\"..\") = 0
+                 7 stat(\"assets/g\", STAT) = 0",
+                "assets/f assets/g",
+            ),
+        ] {
+            let cap = names_during_run(&tag.replace([' ', ','], "-"), lines);
+            assert_eq!(cap.error, None, "{tag}");
+            let got: Vec<_> = cap.paths.iter().map(String::as_str).collect();
+            assert_eq!(got.join(" "), seen, "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_name_given_by_a_dying_process_still_counts() {
+        for (tag, death) in [
+            ("no-result", "8 rename(\"assets\", \"a2\") = ?"),
+            ("no-return", "8 rename(\"assets\", \"a2\" <unfinished ...>"),
+        ] {
+            let cap = names_during_run(
+                tag,
+                &format!(
+                    "7 fork() = 8
+                     {death}
+                     8 +++ killed by SIGKILL +++
+                     7 newfstatat(HERE, \"a2/f\", STAT, 0) = 0
+                     7 newfstatat(HERE, \"assets/g\", STAT, 0) = 0"
+                ),
+            );
+            assert_eq!(cap.error, None, "{tag}");
+            assert_eq!(cap.paths.len(), 2, "{tag}: {:?}", cap.paths);
+        }
+    }
+
+    #[test]
+    fn a_tracked_file_that_was_moved_for_good_is_unresolved() {
+        let cap = names_during_run(
+            "for-good",
+            "7 rename(\"lost\", \"found\") = 0
+             7 newfstatat(HERE, \"found/f\", STAT, 0) = 0",
+        );
+        assert!(cap.error.unwrap().contains("lost/f"));
+    }
+
+    #[test]
+    fn new_names_that_are_not_reads_stay_out() {
+        let cap = names_during_run(
+            "not-reads",
+            "7 openat(HERE, \"assets\", O_WRONLY|O_TMPFILE, 0600) = 5</tmp/#12 (deleted)>
+             7 linkat(HERE, \"/proc/self/fd/5\", HERE, \"out\", AT_SYMLINK_FOLLOW) = 0
+             7 linkat(5</tmp/#12 (deleted)>, \"\", HERE, \"out2\", AT_EMPTY_PATH) = 0
+             7 rename(\"assets\", \"a2\") = -1 EBUSY (Device or resource busy)
+             7 newfstatat(HERE, \"a2/f\", STAT, 0) = 0
+             7 rename(\"scratch\", \"assets/f\") = 0
+             7 symlink(\"nowhere\", \"assets/g\") = 0",
+        );
+        assert_eq!(cap.error, None);
+        assert_eq!(cap.paths, BTreeSet::new());
+    }
+
+    #[test]
+    fn a_missing_file_is_reported_under_the_name_the_checkout_has() {
+        let cap = names_during_run(
+            "ghosts",
+            "7 rename(\"assets\", \"a2\") = 0
+             7 openat(HERE, \"a2/missing\", O_RDONLY) = -1 ENOENT (No such file or directory)
+             7 openat(HERE, \"a2/f/../h\", O_RDONLY) = -1 ENOENT (No such file or directory)
+             7 rename(\"a2\", \"assets\") = 0
+             7 symlink(\"other\", \"t\") = 0
+             7 openat(HERE, \"t/i\", O_RDONLY) = -1 ENOENT (No such file or directory)",
+        );
+        assert_eq!(cap.error, None);
+        let ghosts: Vec<_> = cap.ghost_paths.iter().map(String::as_str).collect();
+        assert_eq!(ghosts, ["assets/h", "assets/missing", "other/i"]);
     }
 
     #[test]

@@ -1,8 +1,10 @@
 use crate::Result;
 use std::{
-    collections::BTreeSet,
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::Write,
+    io::{ErrorKind, Write},
+    ops::Bound,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -24,6 +26,124 @@ const HARDENED_GIT_CONFIG: [&str; 13] = [
     "core.trustctime=true",
     "core.ignoreStat=false",
 ];
+
+/// Names the traced run gave to files. An import reads the filesystem after the
+/// run, when a moved directory may be back and a temporary symlink may be gone.
+#[derive(Default)]
+pub(crate) struct Names {
+    /// New name to the name in the checkout, for tracked files and for
+    /// directories that hold them.
+    moved: BTreeMap<PathBuf, Given>,
+    /// Symlink to its target, as the run wrote it.
+    links: BTreeMap<PathBuf, Given>,
+}
+
+struct Given {
+    is: PathBuf,
+    /// The last trace line at which a lookup could still use this name.
+    until: usize,
+}
+
+impl Names {
+    /// The name the checkout has for what was called `name` at `line`.
+    fn kept<'a>(&self, name: &'a Path, line: usize) -> Cow<'a, Path> {
+        if self.moved.is_empty() {
+            return Cow::Borrowed(name);
+        }
+        name.ancestors()
+            .find_map(|dir| {
+                let given = self.moved.get(dir).filter(|given| line <= given.until)?;
+                rebase(name, dir, &given.is)
+            })
+            .map_or(Cow::Borrowed(name), Cow::Owned)
+    }
+
+    /// The symlink target `name` had at `line`: what the run wrote there, unless
+    /// the checkout now has something other than a symlink under that name.
+    fn target(&self, name: &Path, line: usize) -> std::io::Result<Option<PathBuf>> {
+        let kept = self.kept(name, line);
+        let written = || {
+            let given = self.links.get(name).filter(|given| line <= given.until)?;
+            Some(given.is.clone())
+        };
+        match fs::symlink_metadata(&kept) {
+            Ok(m) if m.is_symlink() => match written() {
+                Some(target) => Ok(Some(target)),
+                None => fs::read_link(&kept).map(Some),
+            },
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => written().map(Some).ok_or(e),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Record a symlink the run made.
+    pub(crate) fn link(&mut self, name: PathBuf, target: PathBuf, line: usize) {
+        retire(&mut self.moved, &name, line);
+        let until = usize::MAX;
+        self.links.insert(name, Given { is: target, until });
+    }
+
+    /// Record renames that took effect together: one, or the two halves of an
+    /// exchange. `line` is where the old names ended.
+    pub(crate) fn rename(&mut self, repo: &Repository, pairs: &[(PathBuf, PathBuf)], line: usize) {
+        let (mut moved, mut links) = (Vec::new(), Vec::new());
+        for (from, to) in pairs {
+            let kept = self.kept(from, usize::MAX).into_owned();
+            if repo.holds_tracked(&kept) {
+                moved.push((to.clone(), kept));
+            }
+            moved.extend(carried(&self.moved, from, to));
+            links.extend(carried(&self.links, from, to));
+        }
+        for (from, to) in pairs {
+            for name in [from, to] {
+                retire(&mut self.moved, name, line);
+                retire(&mut self.links, name, line);
+            }
+        }
+        let until = usize::MAX;
+        for (name, is) in moved {
+            // Back under its own name, it needs no entry.
+            if name != is {
+                self.moved.insert(name, Given { is, until });
+            }
+        }
+        for (name, is) in links {
+            self.links.insert(name, Given { is, until });
+        }
+    }
+}
+
+/// `path` with the leading `from` replaced by `to`.
+pub(crate) fn rebase(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    Some(if rest.as_os_str().is_empty() {
+        to.to_owned()
+    } else {
+        to.join(rest)
+    })
+}
+
+/// Names at or below `from` that are still in use, as they read below `to`.
+fn carried(names: &BTreeMap<PathBuf, Given>, from: &Path, to: &Path) -> Vec<(PathBuf, PathBuf)> {
+    names
+        .range::<Path, _>((Bound::Included(from), Bound::Unbounded))
+        .take_while(|(name, _)| name.starts_with(from))
+        .filter(|(_, given)| given.until == usize::MAX)
+        .filter_map(|(name, given)| Some((rebase(name, from, to)?, given.is.clone())))
+        .collect()
+}
+
+/// End every name at or below `top` after `line`.
+fn retire(names: &mut BTreeMap<PathBuf, Given>, top: &Path, line: usize) {
+    for (_, given) in names
+        .range_mut::<Path, _>((Bound::Included(top), Bound::Unbounded))
+        .take_while(|(name, _)| name.starts_with(top))
+    {
+        given.until = given.until.min(line);
+    }
+}
 
 /// A manifest from the same checkout and revision as the capture.
 pub struct Repository {
@@ -166,6 +286,23 @@ impl Repository {
         self.tracked.contains(name)
     }
 
+    /// Whether `path` is a tracked file or a directory above one.
+    fn holds_tracked(&self, path: &Path) -> bool {
+        if self.root.starts_with(path) {
+            return !self.tracked.is_empty();
+        }
+        let Some(name) = path.strip_prefix(&self.root).ok().and_then(Path::to_str) else {
+            return false;
+        };
+        let inside = format!("{name}/");
+        self.tracked.contains(name)
+            || self
+                .tracked
+                .range(inside.clone()..)
+                .next()
+                .is_some_and(|tracked| tracked.starts_with(&inside))
+    }
+
     pub fn tracked_paths(&self) -> &BTreeSet<String> {
         &self.tracked
     }
@@ -183,15 +320,28 @@ impl Repository {
         }
     }
 
-    /// Walk in kernel order so that a symlink followed by ".." uses its target's parent.
     pub(crate) fn resolve(
         &self,
         path: &Path,
         follow: bool,
         seen: &mut BTreeSet<String>,
     ) -> Result<PathBuf> {
+        self.resolve_during(path, follow, seen, &Names::default(), 0)
+    }
+
+    /// Walk in kernel order so that a symlink followed by ".." uses its target's
+    /// parent. `names` holds what the run had renamed or linked by `line`. The
+    /// result is the name at that time; `seen` gets the names in the checkout.
+    pub(crate) fn resolve_during(
+        &self,
+        path: &Path,
+        follow: bool,
+        seen: &mut BTreeSet<String>,
+        names: &Names,
+        line: usize,
+    ) -> Result<PathBuf> {
         let mut links = 0;
-        self.walk(&self.root.join(path), follow, seen, &mut links)
+        self.walk(&self.root.join(path), follow, seen, &mut links, names, line)
             .map_err(|e| {
                 let raw = path.display().to_string();
                 if e.contains(&raw) {
@@ -206,9 +356,20 @@ impl Repository {
     /// requiring the missing target to exist. Returns `None` for paths outside the
     /// checkout, `.git` internals, already-tracked files, or unresolvable links.
     pub(crate) fn resolve_ghost(&self, path: &Path) -> Option<String> {
+        self.resolve_ghost_during(path, &Names::default(), 0)
+    }
+
+    /// [`Self::resolve_ghost`] with the names the run had given by `line`.
+    pub(crate) fn resolve_ghost_during(
+        &self,
+        path: &Path,
+        names: &Names,
+        line: usize,
+    ) -> Option<String> {
         let mut links = 0;
-        let normalized = self.walk_ghost(&self.root.join(path), &mut links)?;
-        let relative = normalized.strip_prefix(&self.root).ok()?;
+        let normalized = self.walk_ghost(&self.root.join(path), &mut links, names, line)?;
+        let kept = names.kept(&normalized, line);
+        let relative = kept.strip_prefix(&self.root).ok()?;
         let name = relative.to_str()?;
         if name.is_empty()
             || name.contains('\0')
@@ -222,7 +383,13 @@ impl Repository {
         Some(name.to_owned())
     }
 
-    fn walk_ghost(&self, path: &Path, links: &mut usize) -> Option<PathBuf> {
+    fn walk_ghost(
+        &self,
+        path: &Path,
+        links: &mut usize,
+        names: &Names,
+        line: usize,
+    ) -> Option<PathBuf> {
         let mut here = PathBuf::new();
         let mut missing = false;
         for part in path.components() {
@@ -240,21 +407,20 @@ impl Repository {
                     if missing {
                         continue;
                     }
-                    match fs::symlink_metadata(&here) {
-                        Ok(m) if m.is_symlink() => {
+                    match names.target(&here, line) {
+                        Ok(Some(target)) => {
                             *links += 1;
                             if *links > 40 {
                                 return None;
                             }
-                            let target = fs::read_link(&here).ok()?;
                             here.pop();
-                            here = self.walk_ghost(&here.join(target), links)?;
+                            here = self.walk_ghost(&here.join(target), links, names, line)?;
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
                             missing = true;
                         }
                         Err(_) => return None,
-                        Ok(_) => (),
+                        Ok(None) => (),
                     }
                 }
                 Component::Prefix(_) => return None,
@@ -269,6 +435,8 @@ impl Repository {
         follow: bool,
         seen: &mut BTreeSet<String>,
         links: &mut usize,
+        names: &Names,
+        line: usize,
     ) -> Result<PathBuf> {
         let mut here = PathBuf::new();
         let mut parts = path.components().peekable();
@@ -297,38 +465,38 @@ impl Repository {
                             continue;
                         }
                     }
-                    match fs::symlink_metadata(&here) {
-                        Ok(m) if m.is_symlink() => {
-                            self.record(&here, seen);
+                    let kept = names.kept(&here, line);
+                    match names.target(&here, line) {
+                        Ok(Some(target)) => {
+                            self.record(&kept, seen);
                             *links += 1;
                             if *links > 40 {
                                 return Err("too many symbolic links".into());
                             }
-                            let target = fs::read_link(&here).map_err(|e| e.to_string())?;
                             here.pop();
-                            here = self.walk(&here.join(target), true, seen, links)?;
+                            here = self.walk(&here.join(target), true, seen, links, names, line)?;
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
                             if self.tracked.contains(
-                                here.strip_prefix(&self.root)
+                                kept.strip_prefix(&self.root)
                                     .ok()
                                     .and_then(Path::to_str)
                                     .unwrap_or(""),
                             ) {
                                 return Err(format!(
                                     "tracked path missing during resolution: {}",
-                                    here.display()
+                                    kept.display()
                                 ));
                             }
                         }
-                        Err(e) => return Err(format!("resolve {}: {e}", here.display())),
-                        _ => (),
+                        Err(e) => return Err(format!("resolve {}: {e}", kept.display())),
+                        Ok(None) => (),
                     }
                 }
                 Component::Prefix(_) => return Err("expected a Unix path".into()),
             }
         }
-        self.record(&here, seen);
+        self.record(&names.kept(&here, line), seen);
         Ok(here)
     }
 }

@@ -1530,6 +1530,57 @@ open("result", "w").write("allowed" if got >= 0 else "refused")
     }
 }
 
+/// Files read under a name that the command gave them and took away again.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_renamed_and_linked_inputs_are_observed() {
+    let f = Fixture::new();
+    fs::write(f.0.join("tool"), "#!/bin/sh\nexit 0\n").unwrap();
+    f.git_track("assets");
+    for (script, seen) in [
+        (
+            "mv assets kept && cat kept/type/menu.font && mv kept assets",
+            r#"["assets/type/menu.font"]"#,
+        ),
+        (
+            "mv assets kept && (cd kept/type && cat menu.font) && test -e kept/index && mv kept assets",
+            r#"["assets/index","assets/type/menu.font"]"#,
+        ),
+        (
+            "mv assets/index t && cat t && mv t assets/index",
+            r#"["assets/index"]"#,
+        ),
+        ("ln assets/index t && cat t && rm t", r#"["assets/index"]"#),
+        (
+            "ln -s assets t && test -e t/index && cat t/type/menu.font && rm t",
+            r#"["assets/index","assets/type/menu.font"]"#,
+        ),
+        // A scratch working directory is gone by the time the trace is read.
+        (
+            "mkdir s && cd s && test -r ../assets/index && cd .. && rmdir s",
+            r#"["assets/index"]"#,
+        ),
+    ] {
+        let out = live_run(&f, &[], &["sh", "-ec", script]).output().unwrap();
+        let out = check(out, 0);
+        assert!(
+            out.contains(&format!(r#""observed_paths":{seen},"trace_complete":true"#)),
+            "{script}: {out}"
+        );
+    }
+
+    // Scratch files stay out, also when one replaces a tracked file.
+    let program = r#"import os
+open("s", "w").write("index")
+os.rename("s", "t")
+os.replace("t", "assets/index")
+"#;
+    let out = live_run(&f, &[], &[&PYTHON[..], &[program]].concat())
+        .output()
+        .unwrap();
+    assert!(check(out, 0).contains(r#""observed_paths":[],"trace_complete":true"#));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn live_command_output_is_visible_and_kept_off_reports() {
