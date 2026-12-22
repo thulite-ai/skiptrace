@@ -1,5 +1,5 @@
 //! Self-contained, script-free HTML reports styled in the Thulite Vein
-//! aesthetic (`#000000` OLED ground, sparse static starfield + subtle grain,
+//! aesthetic (`#000000` OLED ground, sparse static starfield,
 //! embedded offline Space Grotesk & JetBrains Mono variable fonts under SIL
 //! OFL 1.1, outlined lowercase `thulite` wordmark with a single `#ff2e88` pink
 //! i-dot, calm monochrome obsidian panels, zero scripts, zero external requests).
@@ -182,15 +182,6 @@ const SKY_SVG: &str = concat!(
     r##"</svg>"##,
 );
 
-const GRAIN_SVG: &str = concat!(
-    r#"<svg class="grain" aria-hidden="true">"#,
-    r#"<filter id="thulite-grain">"#,
-    r#"<feTurbulence type="fractalNoise" baseFrequency="0.80" numOctaves="3" stitchTiles="stitch"/>"#,
-    r#"</filter>"#,
-    r#"<rect width="100%" height="100%" filter="url(#thulite-grain)"/>"#,
-    r#"</svg>"#,
-);
-
 /// Outlined lowercase `thulite` wordmark (`viewBox="0 0 544 142"`) with the
 /// single `#ff2e88` pink i-dot (exact geometry from Thulite Vein brand spec).
 const WORDMARK_SVG: &str = concat!(
@@ -254,7 +245,6 @@ a{
 }
 a:hover,a:focus-visible{border-bottom-color:var(--thulite)}
 .sky{position:fixed;inset:0;width:100%;height:100%;z-index:0;pointer-events:none}
-.grain{position:fixed;inset:0;width:100%;height:100%;z-index:1;pointer-events:none;opacity:0.032;mix-blend-mode:overlay}
 .bar,.top,main,footer{position:relative;z-index:2}
 .bar{
   position:sticky;
@@ -506,9 +496,6 @@ footer p{
 @media(prefers-reduced-motion:reduce){
   *{transition:none!important}
 }
-@media(prefers-reduced-transparency:reduce){
-  .grain{display:none}
-}
 @media(prefers-contrast:more){
   :root{
     --line:rgb(255 255 255 / 0.24);
@@ -526,7 +513,7 @@ footer p{
   .verdict .verdict-meta{margin-left:0}
 }
 @media print{
-  .sky,.grain{display:none}
+  .sky{display:none}
   .bar{position:static;background:var(--ink-0)}
 }
 "#;
@@ -549,7 +536,6 @@ fn page_start(title: &str, eyebrow: &str, heading: &str, lead: &str) -> String {
 </head>\n\
 <body>\n\
 {SKY_SVG}\n\
-{GRAIN_SVG}\n\
 <nav class=\"bar\" aria-label=\"Thulite skiptrace\">\n\
   <div class=\"bar-inner\">\n\
     <div class=\"brand\">\n\

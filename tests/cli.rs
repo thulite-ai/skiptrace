@@ -2364,7 +2364,6 @@ fn audit_html_renders_vein_matrix_escapes_paths_and_suppresses_incomplete_sugges
         "JetBrains Mono",
         "font-src data:",
         r#"<svg class="sky""#,
-        r#"<svg class="grain""#,
         r#"viewBox="0 0 544 142""#,
         "#ff2e88",
         "SKIPTRACE",
