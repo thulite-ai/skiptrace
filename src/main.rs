@@ -537,6 +537,35 @@ impl TracePipe {
     }
 }
 
+/// A kept trace that names the tracked files among `inputs`, which the command was
+/// started with. Each gets the line that `strace` prints when a program asks about an
+/// open file, behind the line of the command's own start.
+fn with_open_inputs(trace: &str, repo: &Repository, inputs: &[(String, PathBuf)]) -> String {
+    let (first, rest) = trace.split_at(trace.find('\n').map_or(trace.len(), |end| end + 1));
+    let Some((pid, _)) = first
+        .split_once("execve(")
+        .filter(|_| first.ends_with("= 0\n"))
+    else {
+        return trace.to_owned();
+    };
+    let mut out = first.to_owned();
+    for (fd, path) in inputs {
+        if repo.tracked_names(path).is_empty() {
+            continue;
+        }
+        out.push_str(&format!("{pid}newfstatat({fd}<"));
+        for byte in path.as_os_str().as_encoded_bytes() {
+            if matches!(byte, b' '..=b'~') && !b"<>\"\\".contains(byte) {
+                out.push(char::from(*byte));
+            } else {
+                out.push_str(&format!("\\{byte:03o}"));
+            }
+        }
+        out.push_str(">, \"\", {...}, AT_EMPTY_PATH) = 0\n");
+    }
+    out + rest
+}
+
 /// Writes an answer to stdout. A reader that left early, such as `head`, is not an error.
 fn print_out(text: &str) -> Result<()> {
     let mut out = io::stdout().lock();
@@ -953,8 +982,9 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
     }
 
     let raw_trace = trace_pipe.finish()?;
-    if let Some(path) = &keep_trace {
-        fs::write(path, &raw_trace).map_err(|e| format!("write trace {}: {e}", path.display()))?;
+    let kept_trace = keep_trace.map(|path| (path, with_open_inputs(&raw_trace, &repo, &inherited)));
+    if let Some((path, text)) = &kept_trace {
+        fs::write(path, text).map_err(|e| format!("write trace {}: {e}", path.display()))?;
     }
     let mut capture =
         trace::import_with_options(&repo, Path::new(&cwd), &raw_trace, &import_options);
@@ -993,11 +1023,11 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
         inputs
             .subjects
             .push(Subject::new("observation", "jsonl", row.as_bytes()));
-        if let Some(path) = &keep_trace {
+        if let Some((path, text)) = &kept_trace {
             inputs.subjects.push(Subject::new(
                 "trace",
                 &path.to_string_lossy(),
-                raw_trace.as_bytes(),
+                text.as_bytes(),
             ));
         }
         return plan.finish("run", &repo, &[obs], Vec::new(), issue, inputs);

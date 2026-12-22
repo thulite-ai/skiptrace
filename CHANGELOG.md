@@ -28,7 +28,7 @@ SARIF names a file as a URI. A space, `#` or `%` in a path used to be written as
 
 `skiptrace run` works with Node.js and CMake on current kernels. Their event loop opens an io_uring, which made every such trace incomplete. The command now gets `ENOSYS` for `io_uring_setup` and falls back to calls the trace shows.
 
-A tracked file that the command inherits as standard input, as in `skiptrace run ... -- wc -l < data.csv`, counts as read.
+A tracked file that the command inherits as standard input, as in `skiptrace run ... -- wc -l < data.csv`, counts as read. `--keep-trace` adds a line for it, so that `observe` and `audit` find it in the kept trace.
 
 `--github-workflow` refuses a dynamic path-filter action in a step that begins at the column of `steps:`, or that is written in braces. It used to miss both and report full coverage for the job.
 

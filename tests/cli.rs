@@ -1738,6 +1738,34 @@ fn live_interpreter_of_a_script_is_observed() {
     }
 }
 
+/// A kept trace tells the same as the run it was kept from.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_kept_trace_names_tracked_standard_input() {
+    let f = Fixture::new();
+    f.write("assets/odd <1>\\\"é", "odd");
+    f.git_track("assets");
+    for name in ["assets/index", "assets/odd <1>\\\"é", "scratch"] {
+        let input = fs::File::open(f.0.join(name)).unwrap();
+        let out = live_run(&f, &["--keep-trace", "kept", "--out", "live"], &["cat"])
+            .stdin(input)
+            .output()
+            .unwrap();
+        check(out, 0);
+        let out = Command::new(BIN)
+            .current_dir(&f.0)
+            .args(["observe", "--repo", ".", "--trace", "kept"])
+            .args(["--job", "package", "--revision", "r1"])
+            .output()
+            .unwrap();
+        let live = fs::read_to_string(f.0.join("live")).unwrap();
+        assert_eq!(check(out, 0), live);
+        assert_eq!(live.contains("assets/"), name != "scratch", "{live}");
+        let kept = fs::read_to_string(f.0.join("kept")).unwrap();
+        assert_eq!(kept.contains("newfstatat(0<"), name != "scratch", "{kept}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn live_command_output_is_visible_and_kept_off_reports() {
