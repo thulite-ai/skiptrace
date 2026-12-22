@@ -13,8 +13,9 @@ use std::{
     io::{IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::mpsc,
     thread,
+    time::Duration,
 };
 
 const STRACE_FILTER: &str = "trace=?open,openat,?openat2,?stat,?stat64,?lstat,?lstat64,newfstatat,?fstatat64,?statx,?access,faccessat,?faccessat2,?readlink,readlinkat,statfs,execve,?execveat,clone,?clone3,?fork,?vfork,chdir,fchdir,close,?close_range,dup,?dup2,dup3,fcntl,?fcntl64,getcwd,wait4,waitid,exit,exit_group,chroot,pivot_root,setns,unshare,mount,?move_mount,umount2,?io_uring_setup,?io_uring_enter,?io_uring_register,?open_by_handle_at,?pidfd_getfd,recvmsg,?recvmmsg,?recvmmsg_time64";
@@ -86,7 +87,7 @@ Options:
   --evidence FILE         write thulite-evidence-v1 JSON report to FILE
   --sarif FILE            write SARIF 2.1.0 report to FILE (executionSuccessful: false on exit 2)
   --out JSONL             write canonical observation JSONL to FILE
-  --keep-trace FILE       preserve raw strace capture at FILE instead of deleting temp trace
+  --keep-trace FILE       also write the raw strace capture to FILE
 
 Under run, CMD inherits stdin and stderr while its stdout is suppressed by default (printing a
 tail to stderr on nonzero exit) so the audit report owns the terminal. Pass --show-cmd-output
@@ -331,54 +332,72 @@ fn trace_output_path(path: &Path) -> Result<PathBuf> {
     std::path::absolute(path).map_err(|e| format!("trace path {path:?}: {e}"))
 }
 
-struct TempTrace {
-    path: PathBuf,
-    cleanup: bool,
+/// How long to wait for the end of the trace stream after `strace` exits. Only
+/// a process that reopened the pipe through `/proc` can hold it open longer.
+const TRACE_DRAIN_LIMIT: Duration = Duration::from_secs(10);
+
+/// `strace` writes its trace into a pipe that this process reads. A file on a
+/// full or failing disk loses whole lines while `strace` keeps going, and a
+/// trace with lines missing can parse as complete. A pipe cannot drop data.
+struct TracePipe {
+    writer: Option<fs::File>,
+    /// What `strace -o` opens: this process's descriptor for the write end.
+    target: PathBuf,
+    done: mpsc::Receiver<std::io::Result<Vec<u8>>>,
 }
 
-impl TempTrace {
-    fn create_private() -> Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = env::temp_dir();
-        for _ in 0..64 {
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = trace_output_path(
-                &dir.join(format!("skiptrace-run-{}-{n}.trace", std::process::id())),
-            )?;
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            match opts.open(&path) {
-                Ok(_) => {
-                    return Ok(Self {
-                        path,
-                        cleanup: true,
-                    });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("create temp trace {}: {e}", path.display())),
+impl TracePipe {
+    fn open() -> Result<Self> {
+        let (mut reader, writer) = std::io::pipe().map_err(|e| format!("trace pipe: {e}"))?;
+        let writer = fs::File::from(std::os::fd::OwnedFd::from(writer));
+        let target = PathBuf::from(format!(
+            "/proc/{}/fd/{}",
+            std::process::id(),
+            std::os::fd::AsRawFd::as_raw_fd(&writer)
+        ));
+        // `strace` resolves the target with the same /proc. Check that it names
+        // this pipe and not a descriptor of some other process.
+        let ours = writer.metadata().map_err(|e| format!("trace pipe: {e}"))?;
+        let seen = fs::metadata(&target).map_err(|e| {
+            format!(
+                "trace pipe {}: {e} (skiptrace run needs /proc)",
+                target.display()
+            )
+        })?;
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (seen.dev(), seen.ino()) != (ours.dev(), ours.ino()) {
+                return Err(format!(
+                    "trace pipe {} names another file (is /proc from another PID namespace?)",
+                    target.display()
+                ));
             }
         }
-        Err("could not allocate private temp trace file".into())
+        let (tx, done) = mpsc::channel();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = tx.send(reader.read_to_end(&mut bytes).map(|_| bytes));
+        });
+        Ok(Self {
+            writer: Some(writer),
+            target,
+            done,
+        })
     }
 
-    fn keep(path: PathBuf) -> Self {
-        Self {
-            path,
-            cleanup: false,
-        }
-    }
-}
-
-impl Drop for TempTrace {
-    fn drop(&mut self) {
-        if self.cleanup {
-            let _ = fs::remove_file(&self.path);
-        }
+    /// Close this end and return everything `strace` wrote. Call it after `strace` exited.
+    fn finish(mut self) -> Result<String> {
+        drop(self.writer.take());
+        let bytes = match self.done.recv_timeout(TRACE_DRAIN_LIMIT) {
+            Ok(read) => read.map_err(|e| format!("read trace: {e}"))?,
+            Err(_) => {
+                return Err(format!(
+                    "trace stream still open {}s after strace exited: another process holds it",
+                    TRACE_DRAIN_LIMIT.as_secs()
+                ));
+            }
+        };
+        String::from_utf8(bytes).map_err(|_| "read trace: not valid UTF-8".into())
     }
 }
 
@@ -721,11 +740,7 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
     };
 
     let strace_version = detect_strace_version()?;
-    let kept = keep_trace.is_some();
-    let trace_file = match keep_trace {
-        Some(path) => TempTrace::keep(path),
-        None => TempTrace::create_private()?,
-    };
+    let trace_pipe = TracePipe::open()?;
     let workdir = repo
         .root()
         .join(&cwd)
@@ -744,7 +759,7 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
         let status = Command::new("strace")
             .current_dir(&workdir)
             .args(["-f", "-y", "-s", "4096", "-e", STRACE_FILTER, "-o"])
-            .arg(&trace_file.path)
+            .arg(&trace_pipe.target)
             .arg("--")
             .args(cmd_args)
             .stdout(command_stdout)
@@ -755,7 +770,7 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
         let mut child = Command::new("strace")
             .current_dir(&workdir)
             .args(["-f", "-y", "-s", "4096", "-e", STRACE_FILTER, "-o"])
-            .arg(&trace_file.path)
+            .arg(&trace_pipe.target)
             .arg("--")
             .args(cmd_args)
             .stdout(Stdio::piped())
@@ -780,8 +795,10 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
         }
     }
 
-    let raw_trace = fs::read_to_string(&trace_file.path)
-        .map_err(|e| format!("read trace {}: {e}", trace_file.path.display()))?;
+    let raw_trace = trace_pipe.finish()?;
+    if let Some(path) = &keep_trace {
+        fs::write(path, &raw_trace).map_err(|e| format!("write trace {}: {e}", path.display()))?;
+    }
     let capture = trace::import_with_options(&repo, Path::new(&cwd), &raw_trace, &import_options);
 
     let mut issue = capture.error;
@@ -814,10 +831,10 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
         inputs
             .subjects
             .push(Subject::new("observation", "jsonl", row.as_bytes()));
-        if kept {
+        if let Some(path) = &keep_trace {
             inputs.subjects.push(Subject::new(
                 "trace",
-                &trace_file.path.to_string_lossy(),
+                &path.to_string_lossy(),
                 raw_trace.as_bytes(),
             ));
         }

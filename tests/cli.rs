@@ -1674,17 +1674,18 @@ fn live_trace_path_cannot_start_a_command() {
             .unwrap();
         assert!(String::from_utf8_lossy(&out.stderr).contains("refusing trace path"));
         check(out, 2);
-        let out = live_run(&f, &[], &command)
-            .env("TMPDIR", &path)
-            .output()
-            .unwrap();
-        assert!(String::from_utf8_lossy(&out.stderr).contains("refusing trace path"));
-        check(out, 2);
-        assert!(!nope.exists(), "strace ran {path:?}");
         assert!(
             !ran.exists(),
             "the command ran although {path:?} is refused"
         );
+        // The trace goes through a pipe, so no path under TMPDIR reaches strace.
+        let out = live_run(&f, &[], &command)
+            .env("TMPDIR", &path)
+            .output()
+            .unwrap();
+        assert!(check(out, 0).contains(r#""trace_complete":true"#));
+        assert!(!nope.exists(), "strace ran {path:?}");
+        fs::remove_file(&ran).unwrap();
     }
 
     // Relative names resolve against the caller, not the traced command's cwd.
@@ -1698,6 +1699,80 @@ fn live_trace_path_cannot_start_a_command() {
         assert!(trace.contains("execve("), "{path}");
     }
     assert!(!f.0.join("assets/kept.trace").exists());
+}
+
+/// A full disk under the trace drops whole lines while strace carries on. The
+/// command pads a trace file in TMPDIR to a page boundary, fills the small tmpfs
+/// there, reads 58 files and frees the space again, so no torn line is left.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_full_trace_disk_cannot_drop_lines() {
+    if !Command::new("unshare")
+        .args(["-rm", "true"])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        eprintln!("live_full_trace_disk_cannot_drop_lines needs `unshare -rm`: not run");
+        return;
+    }
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("small")).unwrap();
+    for i in 1..=60 {
+        f.write(&format!("assets/f{i}"), "x");
+    }
+    f.git_track("assets");
+    let program = r#"import os, glob
+tmp = os.environ['TMPDIR']
+fill = os.open(tmp + '/fill', os.O_WRONLY | os.O_CREAT, 0o600)
+names = glob.glob(tmp + '/skiptrace-run-*')
+open('assets/f1').close()
+if names:
+    t = os.open(names[0], os.O_RDONLY)
+    size = lambda: os.lseek(t, 0, 2)
+    def pad(k):
+        try:
+            os.open('/nonexistent-skiptrace/' + ('a' * 200 + '/') * (k // 201) + 'a' * (k % 201), os.O_RDONLY)
+        except OSError:
+            pass
+    s = size(); pad(0); base = size() - s
+    while -size() % 4096:
+        need = -size() % 4096
+        if need < base: need += 4096
+        pad(min(need - base, 2000))
+for n in (4096, 1):
+    try:
+        while True: os.write(fill, b'x' * n)
+    except OSError:
+        pass
+for i in range(2, 60): open('assets/f%d' % i).close()
+os.ftruncate(fill, 0)
+open('assets/f60').close()"#;
+    let script = r#"mount -t tmpfs -o size=256k tmpfs small && TMPDIR="$PWD/small" exec "$@""#;
+    let out = Command::new("unshare")
+        .current_dir(&f.0)
+        .args(["-rm", "sh", "-c", script, "sh", BIN])
+        .args([
+            "run",
+            "--repo",
+            ".",
+            "--job",
+            "package",
+            "--revision",
+            "r1",
+            "--",
+        ])
+        .args(PYTHON)
+        .arg(program)
+        .output()
+        .unwrap();
+    let out = check(out, 0);
+    assert!(out.contains(r#""trace_complete":true"#), "{out}");
+    for i in 1..=60 {
+        assert!(
+            out.contains(&format!("\"assets/f{i}\"")),
+            "assets/f{i}: {out}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
