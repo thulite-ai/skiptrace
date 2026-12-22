@@ -2174,6 +2174,21 @@ fn an_output_never_replaces_an_input_or_another_output() {
         run(&format!("{audit} --html /dev/null --evidence /dev/null")),
         0,
     );
+    // A link to a file that is not there yet names that file. On its own it is a fine place.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("new", f.0.join("link")).unwrap();
+        for (line, flag) in [
+            (format!("{audit} --html new --evidence link"), "--html"),
+            (format!("{audit} --sarif new --html link"), "--html"),
+        ] {
+            refused(&line, &format!("names the same file as {flag}"));
+            let _ = fs::remove_file(f.0.join("new"));
+            assert_eq!(files(), before, "{line}");
+        }
+        check(run(&format!("{audit} --html link")), 0);
+        assert!(f.0.join("new").is_file());
+    }
 }
 
 /// The command reads its standard input. A report there would destroy it.
