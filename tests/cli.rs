@@ -2860,6 +2860,62 @@ fn an_optional_rule_names_a_directory_literally() {
     assert!(text.contains(r"    - '\!q/**'"), "{text}");
 }
 
+/// GitHub obeys `::error::` at the start of a log line and `##[error]` anywhere in it. Azure
+/// Pipelines obeys `##vso[...]` anywhere.
+#[test]
+fn a_path_cannot_give_orders_to_a_ci_runner() {
+    let f = Fixture::new();
+    let names = [
+        "::error::a",
+        "##[add-mask]b",
+        "x #\u{ad}#[debug]c",
+        "##vso[task.setvariable variable=d]e",
+    ];
+    f.write("tracked", &format!("{}\n", names.join("\n")));
+    f.write("rules", "job:\n  - 'src/**'\n");
+    let paths = format!("[\"{}\"]", names.join("\",\""));
+    let row = |complete: bool| {
+        format!(
+            "{{\"revision\":\"##[group]r\u{202e}\",\"job_id\":\"job\",\"feature_set\":[\"##[debug]f\"],\"observed_paths\":{paths},\"ghost_paths\":[\"##[debug]g\"],\"trace_complete\":{complete}}}\n"
+        )
+    };
+    let run = |mode: &str, extra: &[&str]| {
+        f.cmd(mode)
+            .args(["--rules", "rules"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let mut outputs = Vec::new();
+    for (complete, code) in [(true, 1), (false, 2)] {
+        f.write("runs", &row(complete));
+        for extra in [&["--explain", "--suggest", "--ghosts"][..], &["--json"]] {
+            let args = [&["--observations", "runs", "--blind-spots"], extra].concat();
+            outputs.push(run("audit", &args));
+            assert_eq!(outputs.last().unwrap().status.code(), Some(code));
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&outputs[0].stdout)
+            .contains("changing \"\\u0023#[add-mask]b\" does not select job"),
+        "{:?}",
+        outputs[0]
+    );
+    outputs.push(run("blind-spots", &[]));
+    outputs.push(run("blind-spots", &["--format", "json"]));
+    outputs.extend(names.map(|name| f.cmd(name).output().unwrap()));
+    for out in outputs {
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(!text.contains('\u{202e}'), "{text}");
+        let text = text.replace('\u{ad}', "");
+        assert!(
+            !text.lines().any(|line| line.trim().starts_with("::")),
+            "{text}"
+        );
+        assert!(!text.contains("##[") && !text.contains("##vso["), "{text}");
+    }
+}
+
 #[test]
 fn a_hostile_name_does_not_reach_the_terminal() {
     let f = Fixture::new();

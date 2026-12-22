@@ -8,39 +8,75 @@ pub(crate) fn is_unsafe_display(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{61c}'
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}'
                 | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
         )
 }
 
-/// `text` on one line, with escapes for characters that drive a terminal or
-/// hide or reorder text.
-pub fn printable(text: &str) -> String {
+/// True if `rest` starts a command that a CI runner obeys anywhere in a log
+/// line, such as `##[error]` or `##vso[`. Characters that are not ASCII do not
+/// count, since a runner may skip invisible ones.
+fn starts_log_command(rest: &str) -> bool {
+    rest.strip_prefix('#').is_some_and(|rest| {
+        let mut chars = rest.chars().filter(char::is_ascii);
+        chars.next() == Some('#') && chars.find(|c| !c.is_ascii_alphabetic()) == Some('[')
+    })
+}
+
+/// Append `c` as JSON writes it, `\u202e` for example.
+pub(crate) fn push_escape(out: &mut String, c: char) {
+    for unit in c.encode_utf16(&mut [0; 2]) {
+        write!(out, "\\u{unit:04x}").unwrap();
+    }
+}
+
+/// `text` with escapes for what `is_unsafe` names and for the start of every
+/// command that a CI runner would read in a log line.
+fn escaped(text: &str, is_unsafe: impl Fn(char) -> bool) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if is_unsafe_display(c) {
-            write!(out, "\\u{:04x}", c as u32).unwrap();
+    // Runners obey `::error::` only at the start of a line.
+    let mut first = true;
+    for (at, c) in text.char_indices() {
+        let rest = &text[at..];
+        if is_unsafe(c) || starts_log_command(rest) || (first && rest.starts_with("::")) {
+            push_escape(&mut out, c);
         } else {
             out.push(c);
         }
+        first = c == '\n' || (first && !c.is_ascii_graphic());
     }
     out
 }
 
+/// `text` on one line, with escapes for characters that drive a terminal or
+/// hide or reorder text, and for the start of a command in a CI log.
+pub fn printable(text: &str) -> String {
+    escaped(text, is_unsafe_display)
+}
+
+/// A finished report in which a CI runner finds no commands.
+pub(crate) fn log_safe(report: &str) -> String {
+    escaped(report, |_| false)
+}
+
 pub fn quote(text: &str) -> String {
     let mut out = String::from("\"");
-    for c in text.chars() {
+    for (at, c) in text.char_indices() {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            // Every such character is in the basic plane: one escape is enough.
-            c if is_unsafe_display(c) => write!(out, "\\u{:04x}", c as u32).unwrap(),
+            c if is_unsafe_display(c) => push_escape(&mut out, c),
+            '#' if starts_log_command(&text[at..]) => out.push_str("\\u0023"),
             _ => out.push(c),
         }
     }
@@ -212,8 +248,11 @@ mod tests {
         let s = "é🐝\\\"\n\x07";
         assert_eq!(Parser(&quote(s)).string().unwrap(), s);
         assert_eq!(Parser(r#""\ud83d\udc1d""#).string().unwrap(), "🐝");
-        let hidden = "a\u{7f}\u{85}\u{202e}\u{2028}\u{feff}b";
-        assert_eq!(quote(hidden), r#""a\u007f\u0085\u202e\u2028\ufeffb""#);
+        let hidden =
+            "a\u{7f}\u{85}\u{202e}\u{2028}\u{ad}\u{180e}\u{200b}\u{2060}\u{feff}\u{fff9}\u{e0041}b";
+        let shown = r"a\u007f\u0085\u202e\u2028\u00ad\u180e\u200b\u2060\ufeff\ufff9\udb40\udc41b";
+        assert_eq!(printable(hidden), shown);
+        assert_eq!(quote(hidden), format!("\"{shown}\""));
         assert_eq!(Parser(&quote(hidden)).string().unwrap(), hidden);
         for bad in [r#""\ud800""#, r#""\udc00""#, r#""\x20""#] {
             assert!(Parser(bad).string().is_err());

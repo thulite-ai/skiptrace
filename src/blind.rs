@@ -329,8 +329,7 @@ impl BlindSpots {
             }
         }
         more(&mut out, blind_count, TEXT_FILES, "files");
-        out.truncate(out.trim_end().len());
-        out
+        json::log_safe(out.trim_end())
     }
 
     /// One dark, self-contained page styled in the Thulite Vein aesthetic:

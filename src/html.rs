@@ -67,7 +67,7 @@ pub(crate) fn escape_html(text: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
-            c if json::is_unsafe_display(c) => write!(out, "\\u{:04x}", c as u32).unwrap(),
+            c if json::is_unsafe_display(c) => json::push_escape(&mut out, c),
             c => out.push(c),
         }
     }
@@ -85,7 +85,7 @@ fn escape_pre(text: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
             '\n' => out.push('\n'),
-            c if json::is_unsafe_display(c) => write!(out, "\\u{:04x}", c as u32).unwrap(),
+            c if json::is_unsafe_display(c) => json::push_escape(&mut out, c),
             c => out.push(c),
         }
     }

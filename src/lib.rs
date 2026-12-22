@@ -301,10 +301,10 @@ pub struct Report {
 }
 
 pub(crate) fn format_path_display(path: &str) -> String {
-    if path.chars().any(json::is_unsafe_display) {
-        json::quote(path)
-    } else {
+    if printable(path) == path {
         path.to_owned()
+    } else {
+        json::quote(path)
     }
 }
 
@@ -523,7 +523,7 @@ impl Report {
             writeln!(
                 out,
                 "{red}MISS:{reset} job {j} opened {p}, but changing {p} does not select {j} (revision {}, features {})",
-                w.revision,
+                printable(&w.revision),
                 json::array(&w.feature_set),
                 j = w.job_id
             )
@@ -687,7 +687,7 @@ impl Report {
                 out,
                 "{red}incomplete:{reset} job {} at {} (features {})",
                 item.job_id,
-                item.revision,
+                printable(&item.revision),
                 json::array(&item.feature_set)
             )
             .unwrap();
@@ -755,7 +755,7 @@ impl Report {
         if let Some(blind) = &self.blind_spots {
             write!(out, "\n\n{}", blind.text_styled(color)).unwrap();
         }
-        out
+        json::log_safe(&out)
     }
 
     /// Suppress `--suggest` output whenever the report has exit code 2 (incomplete

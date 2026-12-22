@@ -10,7 +10,9 @@ An output never replaces an input file. `skiptrace audit ... --rules rules.yml -
 
 A run that fails puts its `unknown` receipt in a new file or over an earlier report, and leaves any other file alone. A mistyped command line used to overwrite whatever file it named after `--evidence` or `--sarif`. A mistyped subcommand now retires an older report too, which used to stay there and say `pass`.
 
-Errors print the names in them with escapes for control characters, line breaks and characters that reorder text. A path or a field of an observation used to reach the terminal as it was.
+Errors print the names in them with escapes for control characters, line breaks and characters that hide or reorder text. A path or a field of an observation used to reach the terminal as it was.
+
+A path such as `##[add-mask]a` or `::error::b` is printed with an escape, so that it cannot act as a command in the log of a CI runner.
 
 A tracked file now counts as read when the command reads it under another name: after a rename of the file or of a directory above it, through a hard link, or through a symlink that is gone again. These runs used to report a complete trace without the file. The strace filter gains `rename`, `renameat`, `renameat2`, `link`, `linkat`, `symlink` and `symlinkat`.
 
