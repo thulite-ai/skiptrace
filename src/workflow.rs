@@ -84,6 +84,10 @@ impl EventFilter {
             if items.is_empty() {
                 return Err("workflow 'paths' list is empty".into());
             }
+            // GitHub asks for this too.
+            if items.iter().all(|(_, raw)| raw.starts_with('!')) {
+                return Err("workflow 'paths' list needs a pattern without '!'".into());
+            }
             let mut entries = Vec::with_capacity(items.len());
             for (line, raw) in items {
                 let (include, pattern) = raw
@@ -1213,6 +1217,20 @@ jobs:
             "      - env: { A: \"C:\\\\x\\n\\x4\", B: 'it\\s' }\n        run: \"echo \\\"a\\\"\"\n",
         ] {
             read(step).unwrap_or_else(|e| panic!("{step}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_paths_list_needs_a_pattern_that_includes() {
+        for (list, fine) in [
+            ("paths: ['!docs/**']", false),
+            ("paths: ['!docs/**', '!a']", false),
+            ("paths: ['src/**', '!src/a']", true),
+            ("paths-ignore: ['docs/**']", true),
+        ] {
+            let yaml = format!("on:\n  push:\n    {list}\njobs:\n  build:\n    steps:\n");
+            let rules = extract_github_workflow(&yaml, None, GlobDialect::Github);
+            assert_eq!(rules.is_ok(), fine, "{list}");
         }
     }
 
