@@ -10,7 +10,7 @@ A tracked file now counts as read when the command reads it under another name: 
 
 A tracked file that the command inherits as standard input, as in `skiptrace run ... -- wc -l < data.csv`, counts as read.
 
-The HTML reports print paths and commands as typed, without joining characters such as `->`, and their transitions stop when the reader asks for reduced motion.
+The HTML reports print paths and commands as typed, without joining characters such as `->`, and their transitions stop when the reader asks for reduced motion. The header and panels are solid, so nothing behind them is blurred.
 
 The claims in an evidence bundle count in plain words, such as `job filters miss 1 observed tracked input`.
 
