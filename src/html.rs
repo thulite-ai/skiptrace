@@ -233,7 +233,7 @@ const STYLE: &str = r#"
   --ease-out:cubic-bezier(0.2,0.8,0.2,1);
   --state:var(--hornblende);
 }
-*{box-sizing:border-box}
+*{box-sizing:border-box;font-variant-ligatures:no-contextual!important}
 ::selection{background:var(--selection);color:var(--calcite)}
 :focus-visible{outline:2px solid var(--thulite);outline-offset:3px}
 html,body{
@@ -505,6 +505,9 @@ footer p{
   font-size:0.84rem;
   color:var(--hornblende);
 }
+@media(prefers-reduced-motion:reduce){
+  *{transition:none!important}
+}
 @media(prefers-reduced-transparency:reduce){
   .grain{display:none}
   .bar{backdrop-filter:none;-webkit-backdrop-filter:none;background:var(--ink-0)}
@@ -601,7 +604,7 @@ fn plural(n: usize, singular: &str, plural_word: &str) -> String {
 pub(crate) fn render_blind_spots(matrix: &BlindSpots) -> String {
     let mut out = page_start(
         "CI blind spots",
-        "// static coverage map · tracked files vs CI path filters",
+        "Static coverage · offline report",
         "CI blind spots",
         "Every tracked file matched against every configured CI job filter, with build-critical blind spots ranked first.",
     );
@@ -792,7 +795,7 @@ pub(crate) fn render_audit(
 ) -> String {
     let mut out = page_start(
         "Path filter audit",
-        "// strace-observed inputs · deterministic CI path-filter audit",
+        "Observed inputs · offline report",
         "Path filter audit",
         "Tracked inputs and missing-file probes witnessed during execution, checked against CI job path filters.",
     );
@@ -806,16 +809,16 @@ pub(crate) fn render_audit(
     let mut summary_parts = vec![
         format!("exit {code}"),
         format!(
-            "{} misses of {} inputs",
-            report.misses.len(),
-            report.checked_paths
+            "{} of {}",
+            plural(report.misses.len(), "miss", "misses"),
+            plural(report.checked_paths, "input", "inputs")
         ),
     ];
     if report.check_ghosts {
         summary_parts.push(format!(
-            "{} ghost misses of {} probes",
-            report.ghost_misses.len(),
-            report.checked_ghost_paths
+            "{} of {}",
+            plural(report.ghost_misses.len(), "ghost miss", "ghost misses"),
+            plural(report.checked_ghost_paths, "probe", "probes")
         ));
     }
     let issues = report.unknown_traces + report.evidence_gaps.len() + report.errors.len();
