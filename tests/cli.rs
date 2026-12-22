@@ -1799,10 +1799,12 @@ open("input").close()"#;
     let out = check(live_run(&f, &[], &shell).output().unwrap(), 0);
     assert!(out.contains("e (deleted)/input"), "{out}");
 
-    // A removed cwd stays unresolved, also next to a directory with its marker name.
+    // A removed directory stays unresolved, also next to one with its marker name.
+    // `dir_fd` makes every C library name the directory; a plain `os.stat('.')`
+    // uses a call without one in some Python builds.
     for name in ["gone", "e"] {
         let program = format!(
-            "import os\nopen('e (deleted)/input').close()\nos.mkdir('{name}')\nos.chdir('{name}')\nos.rmdir('../{name}')\nos.stat('.')"
+            "import os\nopen('e (deleted)/input').close()\nos.mkdir('{name}')\nfd = os.open('{name}', os.O_RDONLY)\nos.rmdir('{name}')\nos.stat('.', dir_fd=fd)"
         );
         let out = live_run(&f, &[], &[&PYTHON[..], &[&program]].concat())
             .output()
