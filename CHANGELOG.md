@@ -16,7 +16,7 @@ Errors print the names in them with escapes for control characters, line breaks 
 
 A path such as `##[add-mask]a` or `::error::b` is printed with an escape, so that it cannot act as a command in the log of a CI runner.
 
-A tracked file now counts as read when the command reads it under another name: after a rename of the file or of a directory above it, through a hard link, or through a symlink that is gone again. These runs used to report a complete trace without the file. The strace filter gains `rename`, `renameat`, `renameat2`, `link`, `linkat`, `symlink` and `symlinkat`.
+A tracked file now counts as read when the command reads it under another name: after a rename of the file or of a directory above it, through a hard link, or through a symlink that is gone again. These runs used to report a complete trace without the file. The strace filter gains `rename`, `renameat`, `renameat2`, `link`, `linkat`, `symlink` and `symlinkat`. A hard link that was there before the run counts too, as long as it is still there afterwards.
 
 Filters of `dorny/paths-filter` agree with the action in more cases. `*.*` and `{a.*,b}` do not select a file whose name ends with a period. `{+a,b}`, which the action never matches, is refused, and so is a doubled `+`, `$` or `^` in a pattern without a slash, such as `lib*.c++`, which the action reads as a regular expression.
 

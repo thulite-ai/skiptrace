@@ -7,6 +7,7 @@ use std::{
     ops::Bound,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    sync::OnceLock,
 };
 
 /// Settings forced on every `git` invocation so untrusted repository config
@@ -150,6 +151,23 @@ pub struct Repository {
     root: PathBuf,
     tracked: BTreeSet<String>,
     is_git: bool,
+    hard_links: OnceLock<BTreeMap<FileId, Vec<String>>>,
+}
+
+/// The device and the inode of a file, the same for all its names.
+type FileId = (u64, u64);
+
+/// The identity of what stands at `path`, and whether other names lead to it too.
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<(FileId, bool)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok()?;
+    (!meta.is_dir()).then(|| ((meta.dev(), meta.ino()), meta.nlink() > 1))
+}
+
+#[cfg(not(unix))]
+fn file_id(_: &Path) -> Option<(FileId, bool)> {
+    None
 }
 
 impl Repository {
@@ -174,6 +192,7 @@ impl Repository {
             root,
             tracked: paths,
             is_git: false,
+            hard_links: OnceLock::new(),
         })
     }
 
@@ -311,13 +330,40 @@ impl Repository {
         &self.root
     }
 
-    fn record(&self, path: &Path, seen: &mut BTreeSet<String>) {
-        if let Ok(relative) = path.strip_prefix(&self.root)
-            && let Some(name) = relative.to_str()
-            && self.tracked.contains(name)
+    /// The tracked files that have other names too, as they were when this was
+    /// first asked. `skiptrace run` asks before the command starts, which can
+    /// put another file under a tracked name.
+    pub fn hard_links(&self) -> &BTreeMap<(u64, u64), Vec<String>> {
+        self.hard_links.get_or_init(|| {
+            let mut links: BTreeMap<_, Vec<_>> = BTreeMap::new();
+            for name in &self.tracked {
+                if let Some((id, true)) = file_id(&self.root.join(name)) {
+                    links.entry(id).or_default().push(name.clone());
+                }
+            }
+            links
+        })
+    }
+
+    /// The tracked names of the file at `path`: its own, or those of a tracked
+    /// file that `path` is another hard link of.
+    pub fn tracked_names(&self, path: &Path) -> Vec<&str> {
+        if let Some(name) = path.strip_prefix(&self.root).ok().and_then(Path::to_str)
+            && let Some(name) = self.tracked.get(name)
         {
-            seen.insert(name.to_owned());
+            return vec![name];
         }
+        let links = self.hard_links();
+        if links.is_empty() {
+            return Vec::new();
+        }
+        file_id(path)
+            .and_then(|(id, _)| links.get(&id))
+            .map_or_else(Vec::new, |names| names.iter().map(String::as_str).collect())
+    }
+
+    fn record(&self, path: &Path, seen: &mut BTreeSet<String>) {
+        seen.extend(self.tracked_names(path).into_iter().map(str::to_owned));
     }
 
     pub(crate) fn resolve(

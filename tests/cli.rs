@@ -1673,6 +1673,34 @@ fn live_tracked_standard_input_is_observed() {
     assert!(row.contains(r#""observed_paths":[]"#), "{row}");
 }
 
+/// A second name from before the run, which no call in the trace explains.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_hard_link_from_before_the_run_is_observed() {
+    let f = Fixture::new();
+    f.git_track("assets");
+    let dir = f.0.join("links");
+    fs::create_dir(&dir).unwrap();
+    fs::hard_link(f.0.join("assets/index"), dir.join("a")).unwrap();
+    fs::write(dir.join("b"), "own").unwrap();
+    fs::hard_link(dir.join("b"), dir.join("c")).unwrap();
+    let seen = |script: &str| {
+        let out = check(
+            live_run(&f, &[], &["sh", "-ec", script]).output().unwrap(),
+            0,
+        );
+        assert!(out.contains(r#""trace_complete":true"#), "{script}: {out}");
+        out.contains(r#""observed_paths":["assets/index"]"#)
+    };
+    assert!(seen("cat links/a"));
+    assert!(!seen("cat links/b links/c"));
+    let input = fs::File::open(dir.join("a")).unwrap();
+    let out = live_run(&f, &[], &["cat"]).stdin(input).output().unwrap();
+    assert!(check(out, 0).contains(r#""observed_paths":["assets/index"]"#));
+    // The tracked name has another file by the end.
+    assert!(seen("cat links/a && echo new > n && mv n assets/index"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn live_command_output_is_visible_and_kept_off_reports() {

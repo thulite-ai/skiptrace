@@ -537,31 +537,6 @@ impl TracePipe {
     }
 }
 
-/// Tracked files that were open for reading when `skiptrace` started, such as
-/// `data.csv` in `skiptrace run ... -- wc -l < data.csv`. The command inherits
-/// the descriptor, so no call in its trace names the file.
-#[cfg(unix)]
-fn inherited_inputs(repo: &Repository) -> BTreeSet<String> {
-    use std::os::unix::fs::PermissionsExt;
-    let Ok(open) = fs::read_dir("/proc/self/fd") else {
-        return BTreeSet::new();
-    };
-    open.flatten()
-        .filter_map(|entry| {
-            // The link's own mode says how the descriptor was opened.
-            let mode = entry.metadata().ok()?.permissions().mode();
-            let path = fs::read_link(entry.path()).ok()?;
-            let name = path.strip_prefix(repo.root()).ok()?.to_str()?;
-            (mode & 0o400 != 0 && repo.tracked_paths().contains(name)).then(|| name.to_owned())
-        })
-        .collect()
-}
-
-#[cfg(not(unix))]
-fn inherited_inputs(_: &Repository) -> BTreeSet<String> {
-    BTreeSet::new()
-}
-
 /// Writes an answer to stdout. A reader that left early, such as `head`, is not an error.
 fn print_out(text: &str) -> Result<()> {
     let mut out = io::stdout().lock();
@@ -919,7 +894,9 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
     };
 
     let strace_version = detect_strace_version()?;
-    let inherited = inherited_inputs(&repo);
+    let inherited = open_inputs();
+    // Before the command starts, which can put another file under a tracked name.
+    repo.hard_links();
     let trace_pipe = TracePipe::open()?;
     let workdir = repo
         .root()
@@ -981,7 +958,10 @@ fn run_capture(raw_args: Vec<String>) -> Result<u8> {
     }
     let mut capture =
         trace::import_with_options(&repo, Path::new(&cwd), &raw_trace, &import_options);
-    capture.paths.extend(inherited);
+    for (_, path) in &inherited {
+        let names = repo.tracked_names(path);
+        capture.paths.extend(names.into_iter().map(str::to_owned));
+    }
 
     let mut issue = capture.error;
     if !status.success() && !import_options.allow_nonzero_root {
