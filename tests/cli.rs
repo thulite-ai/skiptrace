@@ -29,6 +29,20 @@ impl Fixture {
     fn write(&self, name: &str, s: &str) {
         fs::write(self.0.join(name), s).unwrap();
     }
+    /// Writes an executable script. `install` writes the copy that runs: Linux
+    /// does not start a file that is open for writing, and a file this process
+    /// wrote can still be open in a process another test is starting.
+    fn script(&self, name: &str, s: &str) -> PathBuf {
+        self.write("script.txt", s);
+        let path = self.0.join(name);
+        let mut install = Command::new("install");
+        install
+            .args(["-m", "755"])
+            .arg(self.0.join("script.txt"))
+            .arg(&path);
+        assert!(install.status().unwrap().success());
+        path
+    }
     fn rules(&self, p: &str) {
         self.write("rules", &format!("package:\n  - '{p}'\n"));
     }
@@ -256,13 +270,12 @@ fn incomplete_or_ambiguous_capture_is_unknown() {
 
 #[test]
 fn external_selector_receives_literal_path_and_context() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     let path = "assets/$(echo hi) file";
     f.write(path, "data");
     f.write("tracked", &format!("{path}\nassets/index\n"));
     f.write("runs",&format!(r#"{{"trace_complete":true,"revision":"123","observed_paths":["{path}","assets/index","scratch"],"job_id":"package","feature_set":["print"]}}"#));
-    f.write("choose",r#"#!/bin/sh
+    f.script("choose",r#"#!/bin/sh
 [ "$#" = 1 ] && [ "$SKIPTRACE_REVISION" = 123 ] && [ "$SKIPTRACE_FEATURE_SET" = '["print"]' ] || exit 7
 case "$1" in
   'assets/$(echo hi) file') echo package ;;
@@ -270,7 +283,6 @@ case "$1" in
   *) exit 7 ;;
 esac
 "#);
-    fs::set_permissions(f.0.join("choose"), fs::Permissions::from_mode(0o700)).unwrap();
     let run = || {
         f.cmd("audit")
             .args([
@@ -2434,8 +2446,6 @@ fn blind_spots_report_json_html_and_evidence() {
 #[cfg(unix)]
 #[test]
 fn git_inspection_blocks_core_fsmonitor_trap() {
-    use std::os::unix::fs::PermissionsExt;
-
     let f = Fixture::new();
     let repo = f.0.join("trapped");
     fs::create_dir(&repo).unwrap();
@@ -2454,15 +2464,10 @@ fn git_inspection_blocks_core_fsmonitor_trap() {
     assert!(status.success());
 
     let marker = f.0.join("fsmonitor-pwned");
-    let trap = f.0.join("evil-fsmonitor.sh");
-    fs::write(
-        &trap,
-        format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
-    )
-    .unwrap();
-    let mut perms = fs::metadata(&trap).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&trap, perms).unwrap();
+    let trap = f.script(
+        "evil-fsmonitor.sh",
+        &format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
+    );
 
     let status = Command::new("git")
         .current_dir(&repo)
