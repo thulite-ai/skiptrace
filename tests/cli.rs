@@ -2685,3 +2685,40 @@ fn preview_replays_rule_tiers_and_base_without_writing_the_filters() {
         "package:\n  - 'assets/index'\n"
     );
 }
+
+#[test]
+fn a_hostile_name_does_not_reach_the_terminal() {
+    let f = Fixture::new();
+    f.rules("assets/**");
+    let name = "a\nchecked 9 paths\r\u{1b}[2K\u{202e}\u{2028}";
+    let quoted = name
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\u{1b}', "\\u001b");
+    f.write("runs", &format!("{{\"{quoted}\":1}}\n"));
+    let audit = |rest: &[&str]| {
+        let mut cmd = f.cmd("audit");
+        cmd.args(["--rules", "rules", "--observations"]).args(rest);
+        cmd.output().unwrap()
+    };
+    let mut help = Command::new(env!("CARGO_BIN_EXE_skiptrace"));
+    for (out, help) in [
+        (audit(&["runs"]), false),
+        (audit(&[name]), false),
+        (audit(&["runs", "--require-job", name]), false),
+        (help.arg(name).output().unwrap(), true),
+    ] {
+        assert_eq!(out.status.code(), Some(2));
+        let text = [out.stdout, out.stderr].concat();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            !text.contains(['\r', '\u{1b}', '\u{202e}', '\u{2028}']),
+            "{text}"
+        );
+        assert!(
+            text.contains("a\\u000achecked 9 paths\\u000d\\u001b[2K\\u202e\\u2028"),
+            "{text}"
+        );
+        assert_eq!(text.contains("\nUsage:\n"), help, "{text}");
+    }
+}

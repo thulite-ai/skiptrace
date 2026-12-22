@@ -16,7 +16,7 @@ mod workflow;
 
 pub use blind::{BlindSpots, DirectoryCoverage, blind_spots};
 pub use dorny::{PredicateQuantifier, extract_dorny_filters};
-pub use json::{observation_lines, observations};
+pub use json::{observation_lines, observations, printable};
 pub use paths::Repository;
 pub use selector::{External, GlobDialect, MatchReason, Rules, Selector};
 pub use suggest::{RefusedSuggestion, Suggestion};
@@ -724,7 +724,7 @@ impl Report {
             writeln!(out, "{red}evidence:{reset} checked 0 paths").unwrap();
         }
         for error in &self.errors {
-            writeln!(out, "{red}unknown:{reset} {error}").unwrap();
+            writeln!(out, "{red}unknown:{reset} {}", printable(error)).unwrap();
         }
         let summary_tone = match self.exit_code() {
             0 => green,

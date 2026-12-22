@@ -16,6 +16,20 @@ pub(crate) fn is_unsafe_display(c: char) -> bool {
         )
 }
 
+/// `text` on one line, with escapes for characters that drive a terminal or
+/// hide or reorder text.
+pub fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_unsafe_display(c) {
+            write!(out, "\\u{:04x}", c as u32).unwrap();
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 pub fn quote(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {

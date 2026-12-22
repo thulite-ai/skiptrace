@@ -8,7 +8,7 @@ use skiptrace::{
     AuditOptions, External, GlobDialect, JobSpec, Observation, Policy, PredicateQuantifier, Report,
     Repository, Result, Rules, Selector, WorkflowEvent, audit_with_options, blind_spots,
     evidence::{EvidenceMeta, Subject, blind_spots_evidence, to_sarif, to_thulite_evidence_v1},
-    extract_dorny_filters, extract_github_workflow, observation_lines, trace,
+    extract_dorny_filters, extract_github_workflow, observation_lines, printable, trace,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -466,6 +466,11 @@ fn print_out(text: &str) -> Result<()> {
 
 /// Writes a message to stderr. If that fails too, the exit code still tells.
 fn print_err(text: &str) {
+    // Only the help that some errors end with has lines of its own.
+    let text = match text.strip_suffix(HELP) {
+        Some(message) => format!("{}\n\n{HELP}", printable(message.trim_end())),
+        None => printable(text),
+    };
     let _ = writeln!(io::stderr(), "{text}");
 }
 
