@@ -752,7 +752,7 @@ pub(crate) fn render_blind_spots(matrix: &BlindSpots) -> String {
             out.push_str(if *selected {
                 "<td class=\"t-pass\">SEL</td>"
             } else {
-                "<td class=\"t-quiet\">—</td>"
+                "<td class=\"t-quiet\">·</td>"
             });
         }
         out.push_str("</tr>\n");
@@ -1115,7 +1115,7 @@ fn render_audit_matrix(
 <span><b class=\"t-open\">GHOST</b> ENOENT probe not selected</span>\
 <span><b class=\"t-pass\">READ</b> read &amp; selected</span>\
 <span><b class=\"t-sel\">SEL</b> filter selects</span>\
-<span><b class=\"t-quiet\">—</b> neither</span>\
+<span><b class=\"t-quiet\">·</b> neither</span>\
 </div>\n",
     );
 
@@ -1157,7 +1157,7 @@ fn render_audit_matrix(
                 } else if static_sel {
                     dst.push_str("<td class=\"t-sel\">SEL</td>");
                 } else {
-                    dst.push_str("<td class=\"t-quiet\">—</td>");
+                    dst.push_str("<td class=\"t-quiet\">·</td>");
                 }
             }
             dst.push_str("</tr>\n");
@@ -1195,7 +1195,7 @@ fn render_audit_matrix(
             } else if static_sel {
                 dst.push_str("<td class=\"t-sel\">SEL</td>");
             } else {
-                dst.push_str("<td class=\"t-quiet\">—</td>");
+                dst.push_str("<td class=\"t-quiet\">·</td>");
             }
         }
         dst.push_str("</tr>\n");

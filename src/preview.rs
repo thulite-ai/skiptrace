@@ -3,7 +3,7 @@ use crate::{Report, Rules, html::escape_html};
 use std::fmt::Write;
 
 pub(crate) const CSS: &str = r#"
-.try{border:1px solid var(--line-strong);padding:18px;border-radius:12px;min-width:0;margin:0;color:var(--calcite-2)}
+.try{background:var(--surface);border:1px solid var(--line-strong);padding:18px;border-radius:12px;min-width:0;margin:0;color:var(--calcite-2)}
 .try legend{font-weight:550;color:var(--calcite);padding:0 8px}
 .try label{cursor:pointer;display:inline-flex;align-items:center;min-height:40px;padding:0 12px;gap:7px;font-size:14px}
 .try input{accent-color:var(--thulite);margin:0}
