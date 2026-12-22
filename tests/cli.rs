@@ -1584,6 +1584,32 @@ os.replace("t", "assets/index")
     assert!(check(out, 0).contains(r#""observed_paths":[],"trace_complete":true"#));
 }
 
+/// `skiptrace run ... -- cmd < file`: the shell opened the file before the trace.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_tracked_standard_input_is_observed() {
+    let f = Fixture::new();
+    f.git_track("assets");
+    let open = |name: &str| fs::File::open(f.0.join(name)).unwrap();
+    let run = |file: fs::File| check(live_run(&f, &[], &["cat"]).stdin(file).output().unwrap(), 0);
+    assert!(run(open("assets/index")).contains(r#""observed_paths":["assets/index"]"#));
+    assert!(run(open("scratch")).contains(r#""observed_paths":[]"#));
+
+    // A tracked file that only receives output is not an input.
+    let out = fs::OpenOptions::new()
+        .append(true)
+        .open(f.0.join("assets/index"))
+        .unwrap();
+    let status = live_run(&f, &["--out", "run.jsonl"], &["true"])
+        .stdin(std::process::Stdio::null())
+        .stdout(out)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let row = fs::read_to_string(f.0.join("run.jsonl")).unwrap();
+    assert!(row.contains(r#""observed_paths":[]"#), "{row}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn live_command_output_is_visible_and_kept_off_reports() {
