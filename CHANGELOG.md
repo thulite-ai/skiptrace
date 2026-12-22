@@ -30,7 +30,7 @@ SARIF names a file as a URI. A space, `#` or `%` in a path used to be written as
 
 A tracked file that the command inherits as standard input, as in `skiptrace run ... -- wc -l < data.csv`, counts as read. `--keep-trace` adds a line for it, so that `observe` and `audit` find it in the kept trace.
 
-`--github-workflow` refuses a dynamic path-filter action in a step that begins at the column of `steps:`, or that is written in braces. It used to miss both and report full coverage for the job.
+`--github-workflow` refuses a dynamic path-filter action in a step that begins at the column of `steps:`, or that is written in braces. It used to miss both and report full coverage for the job. The same goes for a name with YAML escapes, such as `"dorny\/paths-filter@v3"`.
 
 The workflow reader accepts more of what GitHub does: a list of event names under `on:`, `push: {}` and other settings in braces on one line, a list at the column of its own event, as in `schedule:`, a single pattern after `paths:`, and an apostrophe in a step's name. A file may start with a byte order mark.
 

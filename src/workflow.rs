@@ -346,6 +346,36 @@ pub(crate) fn unquote_key(key: &str) -> &str {
     }
 }
 
+/// `text` with the escapes of a double-quoted YAML text read. Only good for a search:
+/// a backslash outside such a text is read in the same way, and one that stands for a
+/// blank or a control character becomes a letter.
+fn unescaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('\\') {
+        out.push_str(before);
+        let digits = match after.bytes().next() {
+            Some(b'x') => 2,
+            Some(b'u') => 4,
+            Some(b'U') => 8,
+            _ => 0,
+        };
+        let code = after.get(1..1 + digits).filter(|code| !code.is_empty());
+        if let Some(c) = code
+            .and_then(|code| u32::from_str_radix(code, 16).ok())
+            .and_then(char::from_u32)
+        {
+            out.push(c);
+            rest = &after[1 + digits..];
+        } else {
+            let mut chars = after.chars();
+            out.extend(chars.next());
+            rest = chars.as_str();
+        }
+    }
+    out + rest
+}
+
 pub(crate) fn parse_yaml_scalar(raw: &str, line_no: usize) -> Result<String> {
     let s = raw.trim_matches(BLANK);
     if raw.trim_start_matches(' ').starts_with('\t') {
@@ -895,8 +925,8 @@ pub fn extract_github_workflow(
                 } else {
                     clean
                 };
-                let (key, val) =
-                    split_key_value(item).map_or(("", item), |(key, val)| (unquote_key(key), val));
+                let (key, val) = split_key_value(item).unwrap_or(("", item));
+                let key = unescaped(unquote_key(key));
                 if key == "uses"
                     && (val.is_empty()
                         || val.starts_with(['&', '*', '!'])
@@ -908,8 +938,8 @@ pub fn extract_github_workflow(
                 }
                 // The name of such an action is refused in any form, such as a step
                 // in braces. Action references are case-insensitive on GitHub.
-                let text = item.to_ascii_lowercase();
-                if !matches!(key, "run" | "name")
+                let text = unescaped(item).to_ascii_lowercase();
+                if !matches!(key.as_str(), "run" | "name")
                     && let Some(action) = DYNAMIC_FILTER_ACTIONS
                         .iter()
                         .find(|action| text.contains(*action))
@@ -1161,6 +1191,28 @@ jobs:
                 extract_github_workflow(&yaml, None, GlobDialect::Github).is_err(),
                 "{step}"
             );
+        }
+    }
+
+    #[test]
+    fn a_dynamic_filter_is_found_behind_yaml_escapes() {
+        let read = |step: &str| {
+            let yaml = format!("on: push\njobs:\n  build:\n    steps:\n{step}");
+            extract_github_workflow(&yaml, None, GlobDialect::Github)
+        };
+        for step in [
+            "      - uses: \"dorny\\/paths-filter@v3\"\n",
+            "      - { \"uses\": \"dorny\\x2fpaths-filter@v3\" }\n",
+            "      - \"us\\u0065s\": \"\\U00000064orny/paths-filter@v3\"\n",
+            "      - \"us\\x65s\": >-\n          dorny/paths-filter@v3\n",
+        ] {
+            assert!(read(step).is_err(), "{step}");
+        }
+        for step in [
+            "      - uses: \"actions\\/checkout@v7\"\n",
+            "      - env: { A: \"C:\\\\x\\n\\x4\", B: 'it\\s' }\n        run: \"echo \\\"a\\\"\"\n",
+        ] {
+            read(step).unwrap_or_else(|e| panic!("{step}: {e}"));
         }
     }
 
